@@ -29,7 +29,7 @@ from scipy.optimize import curve_fit
 
 
 class WombatPipeline:
-    def __init__(self, data_dir='./data', db_path='wombatpipeline.db', astap_path='C:/Program Files/astap/astap_cli.exe', dry_run=False, cleanup=False):
+    def __init__(self, data_dir='./data', db_path='wombatpipeline.db', astap_path='C:/Program Files/astap/astap_cli.exe', dry_run=False, cleanup=False, max_workers=None):
         """
         Initialize the pipeline.
         
@@ -38,6 +38,7 @@ class WombatPipeline:
             db_path: Path to SQLite database
             astap_path: Path to ASTAP CLI executable (default: C:/Program Files/astap/astap_cli.exe)
             dry_run: If True, show what would be done without modifying files or database
+            max_workers: Maximum number of parallel workers (default: CPU count)
         """
         self.data_dir = Path(data_dir)
         self.db_path = db_path
@@ -45,6 +46,7 @@ class WombatPipeline:
         self.cleanup = cleanup
         self.conn = None
         self.dry_run = dry_run
+        self.max_workers = max_workers if max_workers else os.cpu_count()
         
         if self.dry_run:
             print("="*60)
@@ -3174,7 +3176,8 @@ class WombatPipeline:
             else:
                 print(f"  ✗ AAVSO report generation failed")
         
-    def run(self, phase3_only=False, phase4_only=False, phase5_only=False, phase6_only=False, obscode='KSCA'):
+    def run(self, phase3_only=False, phase4_only=False, phase5_only=False, phase6_only=False, 
+            obscode='KSCA', scan_only=False, nights_limit=None):
         """
         Main pipeline execution.
         
@@ -3228,6 +3231,12 @@ class WombatPipeline:
                 night_dirs = [d for d in self.data_dir.iterdir() if d.is_dir()]
                 night_dirs.sort()
                 print(f"\nFound {len(night_dirs)} night directories")
+                
+                # Apply nights limit if specified
+                if nights_limit and nights_limit > 0:
+                    original_count = len(night_dirs)
+                    night_dirs = night_dirs[:nights_limit]
+                    print(f"  Limited to {len(night_dirs)} nights (--nights-limit={nights_limit})")
             
             # Extract night names for filtering in phase 3
             night_names = [night_dir.name for night_dir in night_dirs]
@@ -3238,6 +3247,13 @@ class WombatPipeline:
             print("\n" + "="*60)
             print("Phase 1 & 2: Directory scan and calibration complete!")
             print("="*60)
+            
+            # If scan_only mode, stop here
+            if scan_only:
+                print("\n[SCAN ONLY MODE] Stopping after directory scan and database population.")
+                print("Database has been updated with calibration information.")
+                print("Use without --scan-only to continue with science target processing.")
+                return
             
             # Phase 3: Process science targets (only for nights we just scanned)
             self.process_science_targets(night_names)
@@ -3312,6 +3328,12 @@ if __name__ == '__main__':
                         help='Skip phases 1-5, only generate AAVSO reports')
     parser.add_argument('--obscode', default='KSCA',
                         help='AAVSO observer code for reports (default: KSCA)')
+    parser.add_argument('--scan-only', action='store_true',
+                        help='Only scan directories and populate database (stop after phase 1 & 2)')
+    parser.add_argument('--max-workers', type=int, default=None,
+                        help='Maximum number of parallel workers (default: CPU count)')
+    parser.add_argument('--nights-limit', type=int, default=None,
+                        help='Limit number of nights to process (default: all)')
     
     args = parser.parse_args()
     
@@ -3320,11 +3342,13 @@ if __name__ == '__main__':
         db_path=args.db_path,
         astap_path=args.astap_path,
         dry_run=args.dry_run,
-        cleanup=args.cleanup
+        cleanup=args.cleanup,
+        max_workers=args.max_workers
     )
     try:
         pipeline.run(phase3_only=args.phase3_only, phase4_only=args.phase4_only, 
                      phase5_only=args.phase5_only, phase6_only=args.phase6_only,
-                     obscode=args.obscode)
+                     obscode=args.obscode, scan_only=args.scan_only,
+                     nights_limit=args.nights_limit)
     finally:
         pipeline.close()
