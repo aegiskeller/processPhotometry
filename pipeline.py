@@ -22,14 +22,26 @@ import re
 from datetime import datetime
 import requests
 from urllib.parse import urlencode
-from photutils.detection import DAOStarFinder
-from photutils.background import MMMBackground, MADStdBackgroundRMS
-from photutils.aperture import CircularAperture, CircularAnnulus, aperture_photometry
-from scipy.optimize import curve_fit
+
+# Optional imports for photometry (only needed for aperture_photometry operations)
+try:
+    from photutils.detection import DAOStarFinder
+    from photutils.background import MMMBackground, MADStdBackgroundRMS
+    from photutils.aperture import CircularAperture, CircularAnnulus, aperture_photometry
+    PHOTUTILS_AVAILABLE = True
+except ImportError:
+    PHOTUTILS_AVAILABLE = False
+    print("Warning: photutils not installed. Aperture photometry will not be available.")
+
+try:
+    from scipy.optimize import curve_fit
+    SCIPY_AVAILABLE = True
+except ImportError:
+    SCIPY_AVAILABLE = False
 
 
 class WombatPipeline:
-    def __init__(self, data_dir='./data', db_path='wombatpipeline.db', astap_path='C:/Program Files/astap/astap_cli.exe', dry_run=False, cleanup=False):
+    def __init__(self, data_dir='./data', db_path='wombatpipeline.db', astap_path='C:/Program Files/astap/astap_cli.exe', dry_run=False, cleanup=False, max_workers=None):
         """
         Initialize the pipeline.
         
@@ -38,6 +50,7 @@ class WombatPipeline:
             db_path: Path to SQLite database
             astap_path: Path to ASTAP CLI executable (default: C:/Program Files/astap/astap_cli.exe)
             dry_run: If True, show what would be done without modifying files or database
+            max_workers: Maximum number of parallel workers (default: CPU count)
         """
         self.data_dir = Path(data_dir)
         self.db_path = db_path
@@ -45,6 +58,8 @@ class WombatPipeline:
         self.cleanup = cleanup
         self.conn = None
         self.dry_run = dry_run
+        self.max_workers = max_workers if max_workers else os.cpu_count()
+        self.fov_height = None  # Field of view height in arcminutes (image scale)
         
         if self.dry_run:
             print("="*60)
@@ -74,9 +89,17 @@ class WombatPipeline:
                 submitted INTEGER DEFAULT 0,
                 chart_id TEXT,
                 variable_auid TEXT,
+                check_star_label TEXT,
                 PRIMARY KEY (date, target_name, filter)
             )
         ''')
+        
+        # Add check_star_label column if it doesn't exist (migration)
+        try:
+            cursor.execute('ALTER TABLE target ADD COLUMN check_star_label TEXT')
+            self.conn.commit()
+        except Exception:
+            pass  # Column already exists
         
         # Create calibration table
         cursor.execute('''
@@ -695,17 +718,20 @@ class WombatPipeline:
             print(f"    Error calibrating {science_path.name}: {e}")
             return False
             
-    def plate_solve_astap(self, fits_file, fov_attempts=[10, 30]):
+    def plate_solve_astap(self, fits_file, fov_attempts=None, fov_height=None):
         """
         Plate solve a FITS file using ASTAP.
         
         Args:
             fits_file: Path to FITS file
-            fov_attempts: List of FOV values to try in degrees
+            fov_attempts: List of search radius values to try in degrees (default: [10, 30])
+            fov_height: Field of view height in arcminutes (image scale). If None, ASTAP auto-detects.
             
         Returns:
             Dictionary with solution info
         """
+        if fov_attempts is None:
+            fov_attempts = [10, 30]  # Search radius attempts
         if self.dry_run:
             print(f"    [DRY RUN] Would attempt plate solving with ASTAP for: {fits_file.name}")
             return {
@@ -721,6 +747,13 @@ class WombatPipeline:
                 '-r', str(fov),
                 '-update'  # Update FITS header with WCS solution
             ]
+            
+            # Add FOV height parameter if specified
+            if fov_height is not None:
+                if fov_height == 'auto':
+                    cmd.extend(['-fov', 'auto'])
+                else:
+                    cmd.extend(['-fov', str(fov_height)])
             
             try:
                 result = subprocess.run(
@@ -795,86 +828,98 @@ class WombatPipeline:
         Returns:
             Dictionary with target info or None if not found
         """
+        import xml.etree.ElementTree as ET
+        
         try:
-            # VSX API endpoint
+            # VSX API endpoint - returns XML by default
             url = "https://www.aavso.org/vsx/index.php"
             params = {
                 'view': 'api.object',
-                'format': 'json',
                 'ident': target_name
             }
             
             response = requests.get(url, params=params, timeout=30)
             
             if response.status_code == 200:
-                data = response.json()
-                
-                if 'VSXObject' in data and data['VSXObject']:
-                    obj = data['VSXObject']
+                try:
+                    # Parse XML response
+                    root = ET.fromstring(response.text)
                     
-                    # Parse RA/Dec
-                    ra_str = obj.get('RA2000')
-                    dec_str = obj.get('Declination2000')
-                    
-                    if ra_str and dec_str:
-                        # VSX returns RA/Dec as decimal degrees
-                        try:
-                            ra_deg = float(ra_str)
-                            dec_deg = float(dec_str)
-                        except (ValueError, TypeError):
-                            print(f"    Warning: Could not parse coordinates for {obj.get('Name')}")
-                            return 'novsx'
+                    if root.tag == 'VSXObject':
+                        # Extract data from XML
+                        vsx_data = {}
+                        for child in root:
+                            vsx_data[child.tag] = child.text
                         
-                        # Convert to HMS/DMS for display
-                        coord = SkyCoord(ra=ra_deg*u.degree, dec=dec_deg*u.degree)
-                        ra_hms = coord.ra.to_string(unit=u.hour, sep=':')
-                        dec_dms = coord.dec.to_string(unit=u.degree, sep=':')
+                        # Get coordinates
+                        ra_deg_str = vsx_data.get('RA2000')
+                        dec_deg_str = vsx_data.get('Declination2000')
                         
-                        # Parse magnitude values (format: "12.31 V" or "12.8" or "(0.3)")
-                        mag_max_str = obj.get('MaxMag', '')
-                        mag_min_str = obj.get('MinMag', '')
-                        
-                        # Extract numeric value from magnitude string
-                        mag_max = None
-                        mag_min = None
-                        
-                        try:
-                            mag_min = float(mag_min_str.split()[0]) if mag_min_str else None
-                        except (ValueError, IndexError):
+                        if ra_deg_str and dec_deg_str:
+                            # VSX returns RA/Dec as decimal degrees
+                            try:
+                                ra_deg = float(ra_deg_str)
+                                dec_deg = float(dec_deg_str)
+                            except (ValueError, TypeError):
+                                print(f"    Warning: Could not parse coordinates for {vsx_data.get('Name')}")
+                                return 'novsx'
+                            
+                            # Convert to HMS/DMS for display
+                            coord = SkyCoord(ra=ra_deg*u.degree, dec=dec_deg*u.degree)
+                            ra_hms = coord.ra.to_string(unit=u.hour, sep=':')
+                            dec_dms = coord.dec.to_string(unit=u.degree, sep=':')
+                            
+                            # Parse magnitude values (format: "12.31 V" or "12.8" or "(0.3)")
+                            mag_max_str = vsx_data.get('MaxMag', '')
+                            mag_min_str = vsx_data.get('MinMag', '')
+                            
+                            # Extract numeric value from magnitude string
+                            mag_max = None
                             mag_min = None
-                        
-                        # Handle MaxMag: could be absolute value or relative "(0.3)"
-                        if mag_max_str:
-                            if mag_max_str.strip().startswith('(') and mag_max_str.strip().endswith(')'):
-                                # Relative amplitude: MaxMag = MinMag + amplitude
-                                try:
-                                    amplitude = float(mag_max_str.strip('()').split()[0])
-                                    if mag_min is not None:
-                                        mag_max = mag_min + amplitude
-                                except (ValueError, IndexError):
-                                    mag_max = None
-                            else:
-                                # Absolute magnitude value
-                                try:
-                                    mag_max = float(mag_max_str.split()[0])
-                                except (ValueError, IndexError):
-                                    mag_max = None
-                        
-                        return {
-                            'name': obj.get('Name'),
-                            'auid': obj.get('AUID'),
-                            'ra_deg': ra_deg,
-                            'dec_deg': dec_deg,
-                            'ra_hms': ra_hms,
-                            'dec_dms': dec_dms,
-                            'var_type': obj.get('Type'),
-                            'period': obj.get('Period'),
-                            'mag_max': mag_max,
-                            'mag_min': mag_min,
-                            'mag_max_str': mag_max_str,
-                            'mag_min_str': mag_min_str,
-                            'epoch': obj.get('Epoch')
-                        }
+                            
+                            try:
+                                mag_min = float(mag_min_str.split()[0]) if mag_min_str else None
+                            except (ValueError, IndexError):
+                                mag_min = None
+                            
+                            # Handle MaxMag: could be absolute value or relative "(0.3)"
+                            if mag_max_str:
+                                if mag_max_str.strip().startswith('(') and mag_max_str.strip().endswith(')'):
+                                    # Relative amplitude: MaxMag = MinMag + amplitude
+                                    try:
+                                        amplitude = float(mag_max_str.strip('()').split()[0])
+                                        if mag_min is not None:
+                                            mag_max = mag_min + amplitude
+                                    except (ValueError, IndexError):
+                                        mag_max = None
+                                else:
+                                    # Absolute magnitude value
+                                    try:
+                                        mag_max = float(mag_max_str.split()[0])
+                                    except (ValueError, IndexError):
+                                        mag_max = None
+                            
+                            return {
+                                'name': vsx_data.get('Name'),
+                                'auid': vsx_data.get('AUID'),
+                                'ra_deg': ra_deg,
+                                'dec_deg': dec_deg,
+                                'ra_hms': ra_hms,
+                                'dec_dms': dec_dms,
+                                'var_type': vsx_data.get('VariabilityType'),
+                                'period': vsx_data.get('Period'),
+                                'mag_max': mag_max,
+                                'mag_min': mag_min,
+                                'mag_max_str': mag_max_str,
+                                'mag_min_str': mag_min_str,
+                                'epoch': vsx_data.get('Epoch')
+                            }
+                    
+                    return None
+                
+                except ET.ParseError as e:
+                    print(f"    Error parsing VSX response: {e}")
+                    return None
             
             return None
             
@@ -1018,16 +1063,16 @@ class WombatPipeline:
             
             params = {
                 'format': 'json',
+                'ra': target_ra,
+                'dec': target_dec,
                 'fov': fov_arcmin,
-                'maglimit': 17.0  # Magnitude limit
+                'maglimit': 16.0  # Magnitude limit (required parameter)
             }
             
-            # Prefer star name if provided (more reliable than coordinates)
+            # Optional: add star name if provided
             if target_name:
-                params['star'] = target_name
-            else:
-                params['ra'] = target_ra
-                params['dec'] = target_dec
+                # Note: star name parameter not required, coordinates are primary
+                pass
             
             print(f"    Querying VSP for comparison stars...")
             
@@ -1253,6 +1298,8 @@ class WombatPipeline:
             
             # Prepare result
             check_star = best_star.copy()
+            # Preserve original AAVSO label from VSP chart
+            check_star['aavso_label'] = best_star.get('label', 'NA')
             check_star['label'] = 'T2'
             
             # Label remaining stars as C3, C4, ...
@@ -1552,7 +1599,7 @@ class WombatPipeline:
             traceback.print_exc()
             return None
     
-    def create_aavso_report(self, photometry_table_file, obscode, chart_id=None, notes="", date_type='HJD', obstype='CCD'):
+    def create_aavso_report(self, photometry_table_file, obscode, chart_id=None, variable_auid=None, check_star_label=None, notes="", date_type='HJD', obstype='CCD'):
         """
         Create AAVSO Variable Star Report from photometry table.
         
@@ -1560,6 +1607,8 @@ class WombatPipeline:
             photometry_table_file: Path to .tbl photometry file
             obscode: AAVSO observer code (e.g., 'KSCA')
             chart_id: VSP chart identifier (from query_vsp_photometry)
+            variable_auid: AAVSO UID for the variable star (e.g., '000-BFX-571')
+            check_star_label: AAVSO chart label for check star (e.g., '105')
             notes: Observing conditions notes
             date_type: 'JD' or 'HJD' (default: 'HJD')
             obstype: 'CCD' or 'DSLR' (default: 'CCD')
@@ -1599,8 +1648,15 @@ class WombatPipeline:
                 # First part might be AUID or target name
                 target_name = name_parts[0]
             
-            if not target_name:
-                print(f"    ✗ Cannot determine target name from file")
+            # Use variable_auid if provided, otherwise fall back to extracted target_name
+            if variable_auid:
+                star_identifier = variable_auid
+                print(f"    Using AAVSO UID: {star_identifier}")
+            elif target_name:
+                star_identifier = target_name
+                print(f"    Using target name: {star_identifier}")
+            else:
+                print(f"    ✗ Cannot determine star identifier from file or parameters")
                 return None
             
             # AAVSO Extended Format specification
@@ -1647,9 +1703,10 @@ class WombatPipeline:
             
             print(f"    Found {n_comp_stars} comparison stars")
             
-            # Check star information (from VSP query - would be stored)
-            # For now, use placeholder values
-            check_star_label = "T2"
+            # Check star information (from VSP query - stored in database)
+            # Use provided check_star_label if available, otherwise default to "T2"
+            if not check_star_label:
+                check_star_label = "T2"
             check_star_cat_mag = "NA"
             check_star_cat_mag_err = "NA"
             
@@ -1665,7 +1722,8 @@ class WombatPipeline:
             
             # Generate output filename
             timestamp = datetime.now().strftime('%Y%m%d-%Hh%Mm%Ss')
-            output_file = Path(f"AAVSO_AID_Report_{obscode}_{target_name}_{date_type}_{timestamp}.txt")
+            # Use target_name in filename (more readable than AUID)
+            output_file = Path(f"AAVSO_Report_{target_name}_{date_type}_{timestamp}.txt")
             
             if self.dry_run:
                 print(f"    [DRY RUN] Would create AAVSO report: {output_file}")
@@ -1732,8 +1790,8 @@ class WombatPipeline:
                         cmag_value = -2.5 * np.log10(comp_sky / exptime)
                         cmag = f"{cmag_value:.3f}"
                     
-                    # KNAME: Check star name
-                    kname = check_star_label
+                    # KNAME: Check star AAVSO label (column 10)
+                    kname = check_star_label if check_star_label else "NA"
                     
                     # KMAG: Check star magnitude
                     if use_transformed:
@@ -1765,26 +1823,42 @@ class WombatPipeline:
                     # GROUP: Grouping identifier (use 1 for all)
                     group = "1"
                     
-                    # CHART: VSP chart identifier
+                    # CHART: VSP chart identifier (column 14 - redundant with KNAME but kept for spec)
                     chart = chart_id if chart_id else "NA"
                     
                     # NOTES: Extended information
-                    check_amag = f"{float(values[col_idx[check_star_amag_col]]):.3f}"
-                    check_sky = float(values[col_idx[check_star_sky_col]])
-                    exptime = float(values[col_idx['EXPTIME']])
-                    check_ins_mag = -2.5 * np.log10(check_sky / exptime)
-                    
-                    target_sky = float(values[col_idx['Source-Sky_T1']])
-                    target_ins_mag = -2.5 * np.log10(target_sky / exptime)
-                    
-                    notes_parts = [
-                        notes,
-                        f"KMAG={check_amag}",
-                        f"KMAGINS={check_ins_mag:.3f}",
-                        f"KREFMAG={check_star_cat_mag}",
-                        f"KREFERR={check_star_cat_mag_err}",
-                        f"VMAGINS={target_ins_mag:.3f}"
-                    ]
+                    try:
+                        check_amag = f"{float(values[col_idx[check_star_amag_col]]):.3f}"
+                        check_sky = float(values[col_idx[check_star_sky_col]])
+                        exptime = float(values[col_idx['EXPTIME']])
+                        
+                        # Calculate instrumental magnitudes, handling invalid values
+                        if check_sky > 0 and exptime > 0:
+                            check_ins_mag = -2.5 * np.log10(check_sky / exptime)
+                        else:
+                            check_ins_mag = float('nan')
+                        
+                        target_sky = float(values[col_idx['Source-Sky_T1']])
+                        if target_sky > 0 and exptime > 0:
+                            target_ins_mag = -2.5 * np.log10(target_sky / exptime)
+                        else:
+                            target_ins_mag = float('nan')
+                        
+                        notes_parts = [
+                            notes,
+                            f"KMAG={check_amag}",
+                            f"KMAGINS={check_ins_mag:.3f}" if not np.isnan(check_ins_mag) else "KMAGINS=NA",
+                            f"KREFMAG={check_star_cat_mag}",
+                            f"KREFERR={check_star_cat_mag_err}",
+                            f"VMAGINS={target_ins_mag:.3f}" if not np.isnan(target_ins_mag) else "VMAGINS=NA"
+                        ]
+                    except (ValueError, KeyError, ZeroDivisionError) as e:
+                        # If we can't calculate instrumental mags, provide minimal notes
+                        notes_parts = [
+                            notes,
+                            f"KREFMAG={check_star_cat_mag}",
+                            f"KREFERR={check_star_cat_mag_err}"
+                        ]
                     
                     # If single comp star, add CMAGINS
                     if not use_ensemble:
@@ -1793,7 +1867,8 @@ class WombatPipeline:
                     notes_str = "|".join([n for n in notes_parts if n])
                     
                     # Construct data row
-                    data_row = f"{target_name},{date_value},{mag},{merr},{filt},{trans},{mtype},{cname},{cmag},{kname},{kmag},{amass},{group},{chart},{notes_str}"
+                    # Column 1: AAVSO UID (star_identifier), Column 10: Chart ID (kname)
+                    data_row = f"{star_identifier},{date_value},{mag},{merr},{filt},{trans},{mtype},{cname},{cmag},{kname},{kmag},{amass},{group},{chart},{notes_str}"
                     f.write(data_row + "\n")
                     n_rows += 1
             
@@ -2705,7 +2780,7 @@ class WombatPipeline:
                 if self.calibrate_frame(science_file, bias_path, flat_path, output_file):
                     # Plate solve
                     print(f"  Plate solving: {science_file.name}")
-                    solution = self.plate_solve_astap(output_file)
+                    solution = self.plate_solve_astap(output_file, fov_height=self.fov_height)
                     
                     # Record WCS solution
                     if self.dry_run:
@@ -2768,17 +2843,30 @@ class WombatPipeline:
                 self.conn.commit()
             print(f"  Processed {processed_count}/{len(science_files)} frames")
     
-    def process_phase4_photometry(self):
-        """Process Phase 4: VSX queries and comparison star retrieval."""
+    def process_phase4_photometry(self, nights=None):
+        """Process Phase 4: VSX queries and comparison star retrieval.
+        
+        Args:
+            nights: List of night dates to process. If None, process all nights.
+        """
         cursor = self.conn.cursor()
         
         # Get all targets that have been plate solved (have WCS data)
-        cursor.execute('''
-            SELECT DISTINCT date, target_name, filter
-            FROM wcs
-            WHERE success = 1
-            ORDER BY date, target_name, filter
-        ''')
+        if nights:
+            placeholders = ','.join(['?' for _ in nights])
+            cursor.execute(f'''
+                SELECT DISTINCT date, target_name, filter
+                FROM wcs
+                WHERE success = 1 AND date IN ({placeholders})
+                ORDER BY date, target_name, filter
+            ''', nights)
+        else:
+            cursor.execute('''
+                SELECT DISTINCT date, target_name, filter
+                FROM wcs
+                WHERE success = 1
+                ORDER BY date, target_name, filter
+            ''')
         
         targets = cursor.fetchall()
         
@@ -2800,14 +2888,21 @@ class WombatPipeline:
             ''', (date, target_name, filter_name))
             
             result = cursor.fetchone()
-            # Skip if already processed (but allow 'platesolved' and other early statuses to continue)
-            if result and result[0] not in [None, '', 0, 'nocal', 'platesolved']:
+            # Skip if already processed (but allow reprocessing to update check_star_label)
+            # Allow: None, '', 0, 'nocal', 'platesolved', 'ready', 'submitted', 'complete', 'report'
+            if result and result[0] not in [None, '', 0, 'nocal', 'platesolved', 'ready', 'submitted', 'complete', 'report']:
                 print(f"  Already processed (apphot={result[0]})")
                 continue
             
             # Query VSX for target information
-            print(f"  Querying VSX for {target_name}...")
-            vsx_info = self.query_vsx(target_name)
+            # Strip 'V_' prefix if present (e.g., 'V_397 CMa' -> '397 CMa')
+            vsx_search_name = target_name
+            if target_name.startswith('V_'):
+                vsx_search_name = target_name[2:].strip()
+                print(f"  Querying VSX for {vsx_search_name} (stripped 'V_' prefix from {target_name})...")
+            else:
+                print(f"  Querying VSX for {target_name}...")
+            vsx_info = self.query_vsx(vsx_search_name)
             
             if not vsx_info:
                 print(f"  ✗ Target not found in VSX")
@@ -2829,9 +2924,22 @@ class WombatPipeline:
             # Get a representative FITS file for this target/filter (using target_name as directory name)
             # Check if data_dir is already the night directory (avoid double-nesting)
             if self.data_dir.name == date:
+                # data_dir IS the night directory
                 light_dir = self.data_dir / 'Light' / target_name / 'Reduced_images'
             else:
-                light_dir = self.data_dir / date / 'Light' / target_name / 'Reduced_images'
+                # Check if a night subdirectory exists within data_dir
+                night_path = self.data_dir / date
+                if night_path.exists():
+                    light_dir = night_path / 'Light' / target_name / 'Reduced_images'
+                else:
+                    # data_dir might be pointing to parent of all nights, find the actual night
+                    # Search up the tree for the data parent directory
+                    data_parent = self.data_dir.parent / 'data'
+                    if data_parent.exists():
+                        light_dir = data_parent / date / 'Light' / target_name / 'Reduced_images'
+                    else:
+                        # Fall back to assuming data_dir contains the night
+                        light_dir = self.data_dir / date / 'Light' / target_name / 'Reduced_images'
                 
             if not light_dir.exists():
                 print(f"  ✗ Reduced images directory not found: {light_dir}")
@@ -2874,6 +2982,7 @@ class WombatPipeline:
             
             # Extract chart_id from comparison stars
             chart_id = None
+            check_star_label = None
             if comp_stars and isinstance(comp_stars, list) and len(comp_stars) > 0:
                 chart_id = comp_stars[0].get('chart_id')
             
@@ -2901,6 +3010,12 @@ class WombatPipeline:
                 else:
                     print(f"  ✓ {len(filtered_stars)} suitable comparison stars available")
                     apphot_status = 'ready'
+                    
+                    # Select check star to get AAVSO label
+                    stars_dict = self.select_check_star(filtered_stars, vsx_info, filter_name)
+                    if stars_dict and 'check_star' in stars_dict:
+                        check_star = stars_dict['check_star']
+                        check_star_label = check_star.get('aavso_label', None)
             
             # Extract variable star AUID from VSX info
             variable_auid = vsx_info.get('auid', None)
@@ -2912,11 +3027,13 @@ class WombatPipeline:
                     print(f"  [DRY RUN] Would save chart_id: {chart_id}")
                 if variable_auid:
                     print(f"  [DRY RUN] Would save variable_auid: {variable_auid}")
+                if check_star_label:
+                    print(f"  [DRY RUN] Would save check_star_label: {check_star_label}")
             else:
                 cursor.execute('''
-                    UPDATE target SET apphot = ?, chart_id = ?, variable_auid = ?
+                    UPDATE target SET apphot = ?, chart_id = ?, variable_auid = ?, check_star_label = ?
                     WHERE date = ? AND target_name = ? AND filter = ?
-                ''', (apphot_status, chart_id, variable_auid, date, target_name, filter_name))
+                ''', (apphot_status, chart_id, variable_auid, check_star_label, date, target_name, filter_name))
                 
                 self.conn.commit()
             print(f"  Updated apphot status: {apphot_status}")
@@ -2924,18 +3041,33 @@ class WombatPipeline:
                 print(f"  Saved chart_id: {chart_id}")
             if variable_auid:
                 print(f"  Saved variable_auid: {variable_auid}")
+            if check_star_label:
+                print(f"  Saved check_star_label: {check_star_label}")
     
-    def process_phase5_aperture_photometry(self):
-        """Process Phase 5: Execute aperture photometry on ready targets."""
+    def process_phase5_aperture_photometry(self, nights=None):
+        """Process Phase 5: Execute aperture photometry on ready targets.
+        
+        Args:
+            nights: List of night dates to process. If None, process all nights.
+        """
         cursor = self.conn.cursor()
         
         # Get all targets with apphot = 'ready'
-        cursor.execute('''
-            SELECT DISTINCT date, target_name, filter
-            FROM target
-            WHERE apphot = 'ready'
-            ORDER BY date, target_name, filter
-        ''')
+        if nights:
+            placeholders = ','.join(['?' for _ in nights])
+            cursor.execute(f'''
+                SELECT DISTINCT date, target_name, filter
+                FROM target
+                WHERE apphot = 'ready' AND date IN ({placeholders})
+                ORDER BY date, target_name, filter
+            ''', nights)
+        else:
+            cursor.execute('''
+                SELECT DISTINCT date, target_name, filter
+                FROM target
+                WHERE apphot = 'ready'
+                ORDER BY date, target_name, filter
+            ''')
         
         targets = cursor.fetchall()
         
@@ -2958,9 +3090,20 @@ class WombatPipeline:
             
             # Get FITS files
             if self.data_dir.name == date:
+                # data_dir IS the night directory
                 light_dir = self.data_dir / 'Light' / target_name / 'Reduced_images'
             else:
-                light_dir = self.data_dir / date / 'Light' / target_name / 'Reduced_images'
+                # Check if a night subdirectory exists within data_dir
+                night_path = self.data_dir / date
+                if night_path.exists():
+                    light_dir = night_path / 'Light' / target_name / 'Reduced_images'
+                else:
+                    # data_dir might be pointing to parent of all nights, find the actual night
+                    data_parent = self.data_dir.parent / 'data'
+                    if data_parent.exists():
+                        light_dir = data_parent / date / 'Light' / target_name / 'Reduced_images'
+                    else:
+                        light_dir = self.data_dir / date / 'Light' / target_name / 'Reduced_images'
             
             if not light_dir.exists():
                 print(f"  ✗ Reduced images directory not found")
@@ -3087,22 +3230,39 @@ class WombatPipeline:
             else:
                 print(f"  ✗ Photometry failed")
     
-    def process_phase6_aavso_reports(self, obscode='KSCA', date_type='HJD', obstype='CCD', notes=''):
-        """Process Phase 6: Generate AAVSO extended format reports from photometry tables."""
+    def process_phase6_aavso_reports(self, obscode='KSCA', date_type='HJD', obstype='CCD', notes='', nights=None):
+        """Process Phase 6: Generate AAVSO extended format reports from photometry tables.
+        
+        Args:
+            obscode: Observer code
+            date_type: 'JD' or 'HJD'
+            obstype: Observation type (default: CCD)
+            notes: Additional notes
+            nights: List of night dates to process. If None, process all nights.
+        """
         cursor = self.conn.cursor()
         
-        # Get all targets with apphot = 'validate' (ready for AAVSO report generation)
-        cursor.execute('''
-            SELECT DISTINCT date, target_name, filter
-            FROM target
-            WHERE apphot = 'validate'
-            ORDER BY date, target_name, filter
-        ''')
+        # Get all targets ready for AAVSO report generation
+        if nights:
+            placeholders = ','.join(['?' for _ in nights])
+            cursor.execute(f'''
+                SELECT DISTINCT date, target_name, filter
+                FROM target
+                WHERE apphot IN ('ready', 'validate', 'complete', 'report', 'submitted') AND date IN ({placeholders})
+                ORDER BY date, target_name, filter
+            ''', nights)
+        else:
+            cursor.execute('''
+                SELECT DISTINCT date, target_name, filter
+                FROM target
+                WHERE apphot IN ('ready', 'validate', 'complete', 'report', 'submitted')
+                ORDER BY date, target_name, filter
+            ''')
         
         targets = cursor.fetchall()
         
         if not targets:
-            print("\nNo targets ready for validation (apphot='validate')")
+            print("\nNo targets ready for AAVSO report generation")
             return
             
         print(f"\n{'='*60}")
@@ -3114,9 +3274,20 @@ class WombatPipeline:
             
             # Find photometry table
             if self.data_dir.name == date:
+                # data_dir IS the night directory
                 light_dir = self.data_dir / 'Light' / target_name / 'Reduced_images'
             else:
-                light_dir = self.data_dir / date / 'Light' / target_name / 'Reduced_images'
+                # Check if a night subdirectory exists within data_dir
+                night_path = self.data_dir / date
+                if night_path.exists():
+                    light_dir = night_path / 'Light' / target_name / 'Reduced_images'
+                else:
+                    # data_dir might be pointing to parent of all nights, find the actual night
+                    data_parent = self.data_dir.parent / 'data'
+                    if data_parent.exists():
+                        light_dir = data_parent / date / 'Light' / target_name / 'Reduced_images'
+                    else:
+                        light_dir = self.data_dir / date / 'Light' / target_name / 'Reduced_images'
             
             if not light_dir.exists():
                 print(f"  ✗ Reduced images directory not found")
@@ -3136,20 +3307,24 @@ class WombatPipeline:
                 print(f"  ✗ Photometry table not found")
                 continue
             
-            # Get VSP chart ID from database (from Phase 4)
+            # Get VSP chart ID, variable AUID, and check star label from database (from Phase 4)
             cursor.execute('''
-                SELECT chart_id FROM target
+                SELECT chart_id, variable_auid, check_star_label FROM target
                 WHERE date = ? AND target_name = ? AND filter = ?
             ''', (date, target_name, filter_name))
             
             result = cursor.fetchone()
             chart_id = result[0] if result and result[0] else 'NA'
+            variable_auid = result[1] if result and result[1] else None
+            check_star_label = result[2] if result and result[2] else None
             
             # Create AAVSO report
             report_file = self.create_aavso_report(
                 phot_table,
                 obscode=obscode,
                 chart_id=chart_id,
+                variable_auid=variable_auid,
+                check_star_label=check_star_label,
                 notes=notes,
                 date_type=date_type,
                 obstype=obstype
@@ -3174,12 +3349,13 @@ class WombatPipeline:
             else:
                 print(f"  ✗ AAVSO report generation failed")
         
-    def run(self, phase3_only=False, phase4_only=False, phase5_only=False, phase6_only=False, obscode='KSCA'):
+    def run(self, phase3_only=False, phase4_only=False, phase5_only=False, phase6_only=False, 
+            obscode='KSCA', scan_only=False, nights_limit=None):
         """
         Main pipeline execution.
         
         Args:
-            phase3_only: If True, skip phases 1 & 2 and only process science targets
+            phase3_only: If True, skip phases 1 & 2 and only process science targets (WCS solving)
             phase4_only: If True, skip phases 1-3 and only process photometry setup
             phase5_only: If True, skip phases 1-4 and only process aperture photometry
             phase6_only: If True, skip phases 1-5 and only generate AAVSO reports
@@ -3194,30 +3370,36 @@ class WombatPipeline:
             
         self.setup_database()
         
+        # Check if data_dir itself is a night directory first
+        has_cal_or_light = (
+            (self.data_dir / 'Flat').exists() or 
+            (self.data_dir / 'Light').exists() or 
+            (self.data_dir / 'Bias').exists() or
+            (self.data_dir / 'FLAT').exists() or
+            (self.data_dir / 'LIGHT').exists()
+        )
+        
+        # Determine which nights to process based on data_dir
+        night_names = None
+        if has_cal_or_light:
+            # data_dir IS a single night directory
+            night_names = [self.data_dir.name]
+        
         if phase6_only:
             # Skip everything and just do Phase 6
-            self.process_phase6_aavso_reports(obscode=obscode)
+            self.process_phase6_aavso_reports(obscode=obscode, nights=night_names)
         elif phase5_only:
             # Skip everything and just do Phase 5
-            self.process_phase5_aperture_photometry()
+            self.process_phase5_aperture_photometry(nights=night_names)
         elif phase4_only:
             # Skip everything and just do Phase 4
-            self.process_phase4_photometry()
+            self.process_phase4_photometry(nights=night_names)
         elif phase3_only:
-            # Skip phases 1 & 2, do phases 3 & 4
-            self.process_science_targets()
-            self.process_phase4_photometry()
+            # Skip phases 1 & 2, only process science targets (Phase 3)
+            self.process_science_targets(night_names)
         else:
             # Full pipeline: all phases
-            # Check if data_dir itself is a night directory
-            # (contains Flat/Light/Bias or FLAT/LIGHT)
-            has_cal_or_light = (
-                (self.data_dir / 'Flat').exists() or 
-                (self.data_dir / 'Light').exists() or
-                (self.data_dir / 'Bias').exists() or
-                (self.data_dir / 'FLAT').exists() or
-                (self.data_dir / 'LIGHT').exists()
-            )
+            # has_cal_or_light already determined above
             
             if has_cal_or_light:
                 # data_dir IS the night directory
@@ -3228,6 +3410,12 @@ class WombatPipeline:
                 night_dirs = [d for d in self.data_dir.iterdir() if d.is_dir()]
                 night_dirs.sort()
                 print(f"\nFound {len(night_dirs)} night directories")
+                
+                # Apply nights limit if specified
+                if nights_limit and nights_limit > 0:
+                    original_count = len(night_dirs)
+                    night_dirs = night_dirs[:nights_limit]
+                    print(f"  Limited to {len(night_dirs)} nights (--nights-limit={nights_limit})")
             
             # Extract night names for filtering in phase 3
             night_names = [night_dir.name for night_dir in night_dirs]
@@ -3239,24 +3427,28 @@ class WombatPipeline:
             print("Phase 1 & 2: Directory scan and calibration complete!")
             print("="*60)
             
+            # If scan_only mode, stop here
+            if scan_only:
+                print("\n[SCAN ONLY MODE] Stopping after directory scan and database population.")
+                print("Database has been updated with calibration information.")
+                print("Use without --scan-only to continue with science target processing.")
+                return
+            
             # Phase 3: Process science targets (only for nights we just scanned)
             self.process_science_targets(night_names)
             
             # Phase 4: Photometry setup
-            self.process_phase4_photometry()
+            self.process_phase4_photometry(nights=night_names)
             
             # Phase 5: Aperture photometry
-            self.process_phase5_aperture_photometry()
+            self.process_phase5_aperture_photometry(nights=night_names)
             
             # Phase 6: AAVSO report generation
-            self.process_phase6_aavso_reports(obscode=obscode)
+            self.process_phase6_aavso_reports(obscode=obscode, nights=night_names)
         
         print("\n" + "="*60)
         print("Pipeline processing complete!")
         print("="*60)
-        
-        # Print summary
-        self.print_summary()
         
     def print_summary(self):
         """Print summary of database contents."""
@@ -3312,6 +3504,16 @@ if __name__ == '__main__':
                         help='Skip phases 1-5, only generate AAVSO reports')
     parser.add_argument('--obscode', default='KSCA',
                         help='AAVSO observer code for reports (default: KSCA)')
+    parser.add_argument('--scan-only', action='store_true',
+                        help='Only scan directories and populate database (stop after phase 1 & 2)')
+    parser.add_argument('--max-workers', type=int, default=None,
+                        help='Maximum number of parallel workers (default: CPU count)')
+    parser.add_argument('--nights-limit', type=int, default=None,
+                        help='Limit number of nights to process (default: all)')
+    parser.add_argument('--fov-height', type=float, default=None,
+                        help='Field of view height in arcminutes (image scale). Use this if ASTAP fails to solve due to changed image scale. Example: --fov-height 120')
+    parser.add_argument('--fov-auto', action='store_true',
+                        help='Use ASTAP auto-detection for field of view height (useful when image scale varies)')
     
     args = parser.parse_args()
     
@@ -3320,11 +3522,19 @@ if __name__ == '__main__':
         db_path=args.db_path,
         astap_path=args.astap_path,
         dry_run=args.dry_run,
-        cleanup=args.cleanup
+        cleanup=args.cleanup,
+        max_workers=args.max_workers
     )
+    if args.fov_height:
+        pipeline.fov_height = args.fov_height
+        print(f"Using custom FOV height: {args.fov_height}' (arcminutes)")
+    elif args.fov_auto:
+        pipeline.fov_height = 'auto'
+        print(f"Using ASTAP auto-detection for FOV height")
     try:
         pipeline.run(phase3_only=args.phase3_only, phase4_only=args.phase4_only, 
                      phase5_only=args.phase5_only, phase6_only=args.phase6_only,
-                     obscode=args.obscode)
+                     obscode=args.obscode, scan_only=args.scan_only,
+                     nights_limit=args.nights_limit)
     finally:
         pipeline.close()

@@ -57,3 +57,7 @@ find_v*
 list_all*
 *.log
 analyze_zp_outliers*
+data
+vsx*
+VSX*
+quick*
