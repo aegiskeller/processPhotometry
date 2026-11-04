@@ -35,26 +35,27 @@ Interactive web interface for validating photometry results and publishing to AA
 
 ### Prerequisites
 ```bash
-pip install flask
-```
-
-Or install from requirements:
-```bash
-pip install -r requirements_web.txt
+python -m pip install -r requirements_web.txt
 ```
 
 ## Usage
 
 ### Start the Server
 
-**Option 1: Using the start script**
+**Windows PowerShell:**
+```powershell
+.\start_web.ps1
+```
+
+**Linux/macOS:**
 ```bash
 ./start_web.sh
 ```
 
-**Option 2: Direct Python**
+**Direct Python:**
 ```bash
-python3 web_interface.py
+.venv\Scripts\python.exe web_interface.py  # Windows
+python3 web_interface.py                    # Linux/macOS
 ```
 
 ### Access the Interface
