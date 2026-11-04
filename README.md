@@ -41,17 +41,17 @@ All phases are executed automatically. The sections below describe each phase an
 **What it does:**
 Walks every night directory under `--data-dir`, registers bias and flat counts in the database, organises loose flat frames into per-filter subdirectories (`FlatV/`, `FlatB/`, etc.), and median-combines frames into master bias and master flat FITS files.
 
-**Run in isolation (`--scan-only` stops after this phase):**
+**Run in isolation (`--mastercalproc` stops after this phase):**
 
 ```bash
 # Scan directories and populate the database only — no plate solving or photometry
-python pipeline.py --data-dir ./data --scan-only
+python pipeline.py --data-dir ./data --mastercalproc
 
 # Process a single night directory directly
-python pipeline.py --data-dir ./data/20240115 --scan-only
+python pipeline.py --data-dir ./data/20240115 --mastercalproc
 
 # Preview what would happen without touching any files
-python pipeline.py --data-dir ./data --scan-only --dry-run
+python pipeline.py --data-dir ./data --mastercalproc --dry-run
 ```
 
 **Outputs:**
@@ -102,8 +102,8 @@ Queries AAVSO VSX for the variable-star coordinates and metadata, then queries A
 ```bash
 python pipeline.py --data-dir ./data --phase4-only
 
-# Limit to a specific number of nights (useful for testing)
-python pipeline.py --data-dir ./data --phase4-only --nights-limit 1
+# Process a single night
+python pipeline.py --data-dir ./data/20240115 --phase4-only
 ```
 
 **Outputs:**
@@ -174,16 +174,22 @@ RZ Cas,2400000.12345,7.823,0.012,V,NO,STD,105,7.914,132,8.234,1.234,1,X12345Z,
 | `--astap-path PATH` | `C:/Program Files/astap/astap_cli.exe` | ASTAP CLI executable |
 | `--obscode CODE` | `KSCA` | Your AAVSO observer code |
 | `--dry-run` | off | Preview actions without writing any files or database rows |
-| `--scan-only` | off | Stop after Phase 1 & 2 (directory scan) |
+| `--mastercalproc` | off | Run Phase 1 & 2, then stop |
+| `--ffwcsproc` | off | Run Phases 1 through 3, then stop after plate solving |
 | `--phase3-only` | off | Run Phase 3 only (calibration + plate solving) |
 | `--phase4-only` | off | Run Phase 4 only (VSX/VSP queries) |
 | `--phase5-only` | off | Run Phase 5 only (aperture photometry) |
 | `--phase6-only` | off | Run Phase 6 only (transformation + AAVSO report) |
-| `--fov-height N` | auto | Hint ASTAP field-of-view height in arcminutes |
+| `--wcs-quality` | off | Print the WCS data-quality report, then exit |
+| `--reset-phase {4,5,6}` | unset | Reset database state so the selected phase can be rerun |
+| `--fov-height N` | unset | Hint ASTAP field-of-view height in arcminutes |
 | `--fov-auto` | off | Tell ASTAP to auto-detect FOV |
 | `--cleanup` | off | Delete ASTAP sidecar files after plate solving |
 | `--max-workers N` | CPU count | Parallel workers for Phase 5 |
-| `--nights-limit N` | unlimited | Cap the number of nights processed |
+| `--nights-limit N` | unlimited | Cap the number of nights during a full run |
+| `--cloud-sigma N` | `3.0` | Sigma threshold for rejecting cloudy Phase 5 frames |
+
+Run `python pipeline.py --help` for the authoritative CLI syntax.
 
 ---
 
@@ -217,6 +223,8 @@ data/YYYYMMDD/
 The pipeline can also be driven programmatically:
 
 ```python
+from pathlib import Path
+
 from pipeline import WombatPipeline
 
 p = WombatPipeline(

@@ -4,6 +4,8 @@ Quick workflow script for Seestar pipeline - process a single target from start 
 """
 
 from pathlib import Path
+import argparse
+import re
 import sys
 
 import astropy.units as u
@@ -56,7 +58,8 @@ def _parse_target_coords(vsx_info, fallback_ra=None, fallback_dec=None):
 
     return ra_deg, dec_deg
 
-def process_target_workflow(date, target_name, filter_name='IRCUT', solve_wcs=True):
+def process_target_workflow(date, target_name, filter_name='IRCUT', solve_wcs=True,
+                            data_dir='D:/Seestar'):
     """
     Complete workflow for processing Seestar LIGHT frames.
     Collects all LIGHT frames from the date and processes them as the target.
@@ -67,7 +70,7 @@ def process_target_workflow(date, target_name, filter_name='IRCUT', solve_wcs=Tr
     
     # Initialize pipeline
     pipeline = SeestarPipeline(
-        data_dir='D:/Seestar',
+        data_dir=data_dir,
         db_path='seestar_pipeline.db'
     )
     
@@ -75,7 +78,7 @@ def process_target_workflow(date, target_name, filter_name='IRCUT', solve_wcs=Tr
     
     # Step 1: Find all LIGHT frames from this date
     print("\n[1/6] Checking for LIGHT frames...")
-    light_dir = Path(f'D:/Seestar/{date}/LIGHT/{target_name}')
+    light_dir = Path(data_dir) / date / 'LIGHT' / target_name
     
     if not light_dir.exists():
         print(f"[ERROR] LIGHT directory does not exist: {light_dir}")
@@ -192,7 +195,8 @@ def process_target_workflow(date, target_name, filter_name='IRCUT', solve_wcs=Tr
         else:
             fov_arcmin = pipeline.fov_height or 76.2
             print(f"[INFO] Querying VSP for comp stars: RA={target_ra_deg:.6f} Dec={target_dec_deg:.6f} FOV={fov_arcmin:.1f} arcmin")
-            vsp = pipeline.query_vsp_photometry(target_ra_deg, target_dec_deg, fov_arcmin, target_name)
+            vsp_target_name = vsx_info.get('name') or target_name
+            vsp = pipeline.query_vsp_photometry(target_ra_deg, target_dec_deg, fov_arcmin, vsp_target_name)
 
             if not vsp or not vsp.get('comp_stars'):
                 print("[WARN] No comparison stars returned from VSP; skipping photometry")
@@ -371,23 +375,107 @@ def process_target_workflow(date, target_name, filter_name='IRCUT', solve_wcs=Tr
     return True
 
 
+def process_night_workflow(date, solve_wcs=True, data_dir='D:/Seestar'):
+    """Process every target directory for an observation night."""
+    light_dir = Path(data_dir) / date / 'LIGHT'
+    if not light_dir.exists():
+        print(f"[ERROR] LIGHT directory does not exist: {light_dir}")
+        return False
+
+    target_dirs = sorted(path for path in light_dir.iterdir() if path.is_dir())
+    if not target_dirs:
+        print(f"[ERROR] No target directories found in {light_dir}")
+        return False
+
+    print(f"Found {len(target_dirs)} targets for {date}")
+    filter_detector = SeestarPipeline(data_dir=data_dir)
+    all_succeeded = True
+    for target_dir in target_dirs:
+        fits_files = sorted(target_dir.glob('*.fits'))
+        if not fits_files:
+            print(f"[WARN] No FITS files found in {target_dir}; skipping")
+            continue
+
+        filter_name = filter_detector.get_filter_from_fits(fits_files[0]) or 'IRCUT'
+        succeeded = process_target_workflow(
+            date,
+            target_dir.name,
+            filter_name,
+            solve_wcs=solve_wcs,
+            data_dir=data_dir
+        )
+        all_succeeded = succeeded and all_succeeded
+
+    filter_detector.close()
+    return all_succeeded
+
+
+def process_all_nights_workflow(solve_wcs=True, data_dir='D:/Seestar'):
+    """Process every observation night beneath the data directory."""
+    data_path = Path(data_dir)
+    if not data_path.exists():
+        print(f"[ERROR] Data directory does not exist: {data_path}")
+        return False
+
+    night_dirs = sorted(
+        path for path in data_path.iterdir()
+        if path.is_dir()
+        and re.fullmatch(r'\d{4}-\d{2}-\d{2}', path.name)
+        and (path / 'LIGHT').is_dir()
+    )
+    if not night_dirs:
+        print(f"[ERROR] No observation nights found in {data_path}")
+        return False
+
+    print(f"Found {len(night_dirs)} observation nights in {data_path}")
+    all_succeeded = True
+    for night_dir in night_dirs:
+        succeeded = process_night_workflow(
+            night_dir.name,
+            solve_wcs=solve_wcs,
+            data_dir=data_dir
+        )
+        all_succeeded = succeeded and all_succeeded
+
+    return all_succeeded
+
+
 def main():
     """Command-line interface for workflow."""
-    if len(sys.argv) < 3:
-        print("Usage: python workflow_seestar.py <date> <target_name> [filter] [--no-solve]")
-        print()
-        print("Examples:")
-        print("  python workflow_seestar.py 2024-09-01 SA112")
-        print("  python workflow_seestar.py 2024-09-01 SA112 IRCUT")
-        print("  python workflow_seestar.py 2024-09-01 SA112 IRCUT --no-solve")
-        sys.exit(1)
-    
-    date = sys.argv[1]
-    target_name = sys.argv[2]
-    filter_name = sys.argv[3] if len(sys.argv) > 3 and not sys.argv[3].startswith('--') else 'IRCUT'
-    solve_wcs = '--no-solve' not in sys.argv
-    
-    success = process_target_workflow(date, target_name, filter_name, solve_wcs)
+    parser = argparse.ArgumentParser(
+        description='Process Seestar targets from one night or the entire data directory'
+    )
+    parser.add_argument('date', nargs='?', help='Observation date (YYYY-MM-DD)')
+    parser.add_argument('target_name', nargs='?', help='Target directory name (default: all targets)')
+    parser.add_argument('filter', nargs='?', default='IRCUT', help='Filter name (default: IRCUT)')
+    parser.add_argument('--data-dir', default='D:/Seestar', help='Root Seestar data directory')
+    parser.add_argument('--no-solve', action='store_true', help='Reuse existing WCS solutions')
+    parser.add_argument('--all', action='store_true', help='Process every observation night in the data directory')
+    args = parser.parse_args()
+
+    if args.all:
+        if args.date or args.target_name:
+            parser.error('--all cannot be combined with a date or target name')
+        success = process_all_nights_workflow(
+            solve_wcs=not args.no_solve,
+            data_dir=args.data_dir
+        )
+    elif not args.date:
+        parser.error('date is required unless --all is specified')
+    elif args.target_name:
+        success = process_target_workflow(
+            args.date,
+            args.target_name,
+            args.filter,
+            solve_wcs=not args.no_solve,
+            data_dir=args.data_dir
+        )
+    else:
+        success = process_night_workflow(
+            args.date,
+            solve_wcs=not args.no_solve,
+            data_dir=args.data_dir
+        )
     sys.exit(0 if success else 1)
 
 

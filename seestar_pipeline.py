@@ -538,6 +538,29 @@ class SeestarPipeline:
             self.conn.commit()
         
         print(f"\nWCS solving complete: {solved_count} solved, {failed_count} failed")
+
+    def solve_wcs_for_night(self, date):
+        """Solve WCS for every target in an observation night."""
+        light_dir = self.data_dir / date / 'LIGHT'
+
+        if not light_dir.exists():
+            print(f"LIGHT directory does not exist: {light_dir}")
+            return
+
+        target_dirs = sorted(path for path in light_dir.iterdir() if path.is_dir())
+        if not target_dirs:
+            print(f"No target directories found in {light_dir}")
+            return
+
+        print(f"Found {len(target_dirs)} targets for {date}")
+        for target_dir in target_dirs:
+            fits_files = sorted(target_dir.glob('*.fits'))
+            if not fits_files:
+                print(f"No FITS files found in {target_dir}")
+                continue
+
+            filter_name = self.get_filter_from_fits(fits_files[0]) or 'IRCUT'
+            self.solve_wcs_for_target(date, target_dir.name, filter_name)
         
     def get_fov_from_wcs(self, fits_file):
         """
@@ -633,25 +656,30 @@ class SeestarPipeline:
         Returns:
             Dictionary with comparison stars or None
         """
-        base_url = "https://www.aavso.org/apps/vsp/api/chart/"
+        base_url = "https://apps.aavso.org/vsp/api/chart/"
         
+        # Preserve the caller-provided FOV in arcminutes. The VSP endpoint
+        # expects the chart field size in arcminutes, and this pipeline already
+        # tracks the FOV in arcminutes from its metadata.
+        fov_value = fov_arcmin if fov_arcmin is not None else 1.0
+
         params = {
-            'format': 'json',
-            'ra': target_ra,
-            'dec': target_dec,
-            'fov': fov_arcmin,
-            'maglimit': 16.0
+            'fov': fov_value,
+            'maglimit': 14.5
         }
-        
+
         if target_name:
-            # Optional: can add star name, but not required
-            pass
+            params['star'] = target_name
+        else:
+            params['ra'] = target_ra
+            params['dec'] = target_dec
         
         try:
             headers = {
-                'User-Agent': 'SeestarPipeline/1.0 (contact: none)'
+                'Accept': 'application/json',
+                'User-Agent': 'SeestarPipeline/1.0'
             }
-            response = requests.get(base_url, params=params, headers=headers, timeout=30)
+            response = requests.get(base_url, params=params, headers=headers, timeout=60)
             response.raise_for_status()
             text = response.text
             try:
@@ -1072,8 +1100,8 @@ def main():
     parser.add_argument('--data-dir', default='./data/Seestar', help='Seestar data directory')
     parser.add_argument('--db', default='seestar_pipeline.db', help='Database path')
     parser.add_argument('--scan', action='store_true', help='Scan all nights')
-    parser.add_argument('--solve-wcs', nargs=3, metavar=('DATE', 'TARGET', 'FILTER'),
-                       help='Solve WCS for specific target')
+    parser.add_argument('--solve-wcs', nargs='+', metavar='VALUE',
+                       help='Solve WCS for DATE, or for DATE TARGET FILTER')
     parser.add_argument('--dry-run', action='store_true', help='Dry run mode')
     
     args = parser.parse_args()
@@ -1091,8 +1119,13 @@ def main():
         pipeline.scan_all_nights()
     
     if args.solve_wcs:
-        date, target, filter_name = args.solve_wcs
-        pipeline.solve_wcs_for_target(date, target, filter_name)
+        if len(args.solve_wcs) == 1:
+            pipeline.solve_wcs_for_night(args.solve_wcs[0])
+        elif len(args.solve_wcs) == 3:
+            date, target, filter_name = args.solve_wcs
+            pipeline.solve_wcs_for_target(date, target, filter_name)
+        else:
+            parser.error('--solve-wcs requires DATE or DATE TARGET FILTER')
     
     pipeline.close()
 

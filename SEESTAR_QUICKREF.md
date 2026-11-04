@@ -10,6 +10,12 @@ python seestar_pipeline.py --scan
 
 ### 2. Process a Single Target
 ```bash
+# Process every target in every night under the data directory
+python workflow_seestar.py --all --data-dir "\\Gaslight\d\Seestar" --no-solve
+
+# Process every target in a night
+python workflow_seestar.py 2024-09-01 --no-solve
+
 # Full workflow (scan + WCS solve + VSX query)
 python workflow_seestar.py 2024-09-01 SA112
 
@@ -34,6 +40,9 @@ python seestar_pipeline.py --scan
 # Scan in dry-run mode (no database changes)
 python seestar_pipeline.py --scan --dry-run
 
+# Solve WCS for every target in a night
+python seestar_pipeline.py --solve-wcs 2024-09-01
+
 # Solve WCS for specific target
 python seestar_pipeline.py --solve-wcs 2024-09-01 SA112 IRCUT
 
@@ -44,6 +53,9 @@ python seestar_pipeline.py --data-dir ./data/Seestar --scan
 ### Workflow Script
 
 ```bash
+# Process all nights and targets
+python workflow_seestar.py --all --data-dir "\\Gaslight\d\Seestar" --no-solve
+
 # Process target (auto-detects IRCUT filter)
 python workflow_seestar.py 2024-09-01 SA112
 
@@ -52,6 +64,9 @@ python workflow_seestar.py 2024-09-01 "BM Phe" LP
 
 # Skip WCS solving
 python workflow_seestar.py 2024-09-01 SA112 --no-solve
+
+# Use a custom data directory
+python workflow_seestar.py 2026-09-25 V0533Aqr IRCUT --data-dir "\\Gaslight\d\Seestar" --no-solve
 ```
 
 ## Python API

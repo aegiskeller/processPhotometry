@@ -348,6 +348,7 @@
         let currentTarget = null;
         let lightcurveData = null;
         let rejectedPoints = new Set();
+        let restoredPoints = new Set();
         
         // Load targets on page load
         document.addEventListener('DOMContentLoaded', () => {
@@ -408,6 +409,7 @@
         async function selectTarget(date, targetName, filter) {
             currentTarget = { date, target_name: targetName, filter };
             rejectedPoints.clear();
+            restoredPoints.clear();
             
             // Update UI selection
             document.querySelectorAll('.target-item').forEach(item => {
@@ -429,6 +431,13 @@
                     showInfo('Error: ' + lightcurveData.error, 'error');
                     return;
                 }
+
+                [...lightcurveData.T1, ...lightcurveData.T2].forEach(point => {
+                    const star = lightcurveData.T1.includes(point) ? 'T1' : 'T2';
+                    const key = `${star}_${point.index}`;
+                    if (point.user_rejected) rejectedPoints.add(key);
+                    if (point.restored) restoredPoints.add(key);
+                });
                 
                 plotLightcurve();
                 
@@ -440,17 +449,20 @@
         
         function plotLightcurve() {
             if (!lightcurveData) return;
+
+            const isRejected = (point, star) =>
+                rejectedPoints.has(`${star}_${point.index}`) ||
+                (point.pipeline_rejected && !restoredPoints.has(`${star}_${point.index}`));
             
             // Calculate HJD offset for cleaner display
             const hjdOffset = Math.floor(lightcurveData.T1[0].hjd);
             
-            // Filter out points rejected by sigma clipping AND user rejections
-            const t1Data = lightcurveData.T1.filter(p => !p.rejected && !rejectedPoints.has(`T1_${p.index}`));
-            const t2Data = lightcurveData.T2.filter(p => !p.rejected && !rejectedPoints.has(`T2_${p.index}`));
+            // Filter out points rejected by sigma clipping or by the user.
+            const t1Data = lightcurveData.T1.filter(p => !isRejected(p, 'T1'));
+            const t2Data = lightcurveData.T2.filter(p => !isRejected(p, 'T2'));
             
-            // Show both sigma-clipped and user-rejected points
-            const t1Rejected = lightcurveData.T1.filter(p => p.rejected || rejectedPoints.has(`T1_${p.index}`));
-            const t2Rejected = lightcurveData.T2.filter(p => p.rejected || rejectedPoints.has(`T2_${p.index}`));
+            const t1Rejected = lightcurveData.T1.filter(p => isRejected(p, 'T1'));
+            const t2Rejected = lightcurveData.T2.filter(p => isRejected(p, 'T2'));
             
             const traces = [
                 // T1 - Variable (blue)
@@ -507,6 +519,7 @@
                         line: { width: 2 }
                     },
                     type: 'scatter',
+                    customdata: t1Rejected.map(p => ({ star: 'T1', index: p.index })),
                     showlegend: true
                 });
             }
@@ -524,6 +537,7 @@
                         line: { width: 2 }
                     },
                     type: 'scatter',
+                    customdata: t2Rejected.map(p => ({ star: 'T2', index: p.index })),
                     showlegend: true
                 });
             }
@@ -603,7 +617,8 @@
                     eventData.points.forEach(point => {
                         const customData = point.data.customdata[point.pointIndex];
                         const dataIndex = customData.index;
-                        // Reject both T1 and T2 at the same index (synchronized rejection)
+                        restoredPoints.delete(`T1_${dataIndex}`);
+                        restoredPoints.delete(`T2_${dataIndex}`);
                         rejectedPoints.add(`T1_${dataIndex}`);
                         rejectedPoints.add(`T2_${dataIndex}`);
                     });
@@ -617,12 +632,29 @@
                 if (eventData.points.length > 0) {
                     const point = eventData.points[0];
                     const customData = point.data.customdata[point.pointIndex];
-                    const key = `${customData.star}_${customData.index}`;
-                    
-                    if (rejectedPoints.has(key)) {
-                        rejectedPoints.delete(key);
+                    const dataIndex = customData.index;
+                    const keys = [`T1_${dataIndex}`, `T2_${dataIndex}`];
+                    const sourcePoint = lightcurveData.T1.find(p => p.index === dataIndex);
+
+                    if (sourcePoint && sourcePoint.pipeline_rejected) {
+                        const isRestored = keys.every(key => restoredPoints.has(key));
+                        keys.forEach(key => {
+                            rejectedPoints.delete(key);
+                            if (isRestored) {
+                                restoredPoints.delete(key);
+                            } else {
+                                restoredPoints.add(key);
+                            }
+                        });
                     } else {
-                        rejectedPoints.add(key);
+                        const isUserRejected = keys.some(key => rejectedPoints.has(key));
+                        keys.forEach(key => {
+                            if (isUserRejected) {
+                                rejectedPoints.delete(key);
+                            } else {
+                                rejectedPoints.add(key);
+                            }
+                        });
                     }
                     updateRejectedCount();
                     plotLightcurve();
@@ -632,10 +664,14 @@
         
         function updateRejectedCount() {
             const countEl = document.getElementById('rejected-count');
-            const count = rejectedPoints.size;
+            const rejectedCount = rejectedPoints.size / 2;
+            const restoredCount = restoredPoints.size / 2;
             
-            if (count > 0) {
-                countEl.textContent = `${count} point${count > 1 ? 's' : ''} rejected`;
+            if (rejectedCount > 0 || restoredCount > 0) {
+                const parts = [];
+                if (rejectedCount > 0) parts.push(`${rejectedCount} rejected`);
+                if (restoredCount > 0) parts.push(`${restoredCount} restored`);
+                countEl.textContent = parts.join(', ');
                 countEl.style.display = 'block';
             } else {
                 countEl.style.display = 'none';
@@ -678,20 +714,17 @@
         async function approveTarget() {
             if (!currentTarget) return;
             
-            // Save rejected points if any
-            if (rejectedPoints.size > 0) {
-                const rejectedIndices = Array.from(rejectedPoints);
-                await fetch('/api/target/save_rejected_points', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        date: currentTarget.date,
-                        target_name: currentTarget.target_name,
-                        filter: currentTarget.filter,
-                        rejected_indices: rejectedIndices
-                    })
-                });
-            }
+            await fetch('/api/target/save_rejected_points', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    date: currentTarget.date,
+                    target_name: currentTarget.target_name,
+                    filter: currentTarget.filter,
+                    rejected_indices: Array.from(rejectedPoints),
+                    restored_indices: Array.from(restoredPoints)
+                })
+            });
             
             try {
                 const response = await fetch('/api/target/update_status', {
@@ -731,7 +764,8 @@
                         date: currentTarget.date,
                         target_name: currentTarget.target_name,
                         filter: currentTarget.filter,
-                        rejected_indices: Array.from(rejectedPoints)
+                        rejected_indices: Array.from(rejectedPoints),
+                        restored_indices: Array.from(restoredPoints)
                     })
                 });
                 
@@ -800,6 +834,7 @@
             currentTarget = null;
             lightcurveData = null;
             rejectedPoints.clear();
+            restoredPoints.clear();
             
             document.querySelectorAll('.target-item').forEach(item => {
                 item.classList.remove('selected');

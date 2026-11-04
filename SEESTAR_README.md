@@ -65,6 +65,9 @@ pipeline.scan_all_nights()
 # Scan all nights
 python seestar_pipeline.py --scan
 
+# Solve WCS for every target in a night
+python seestar_pipeline.py --solve-wcs 2024-09-01
+
 # Solve WCS for specific target
 python seestar_pipeline.py --solve-wcs 2024-09-01 SA112 IRCUT
 
@@ -152,6 +155,11 @@ results = pipeline.perform_aperture_photometry(
 | **FOV** | Variable | Fixed (~71 arcmin) |
 
 ## Workflow
+
+Process every target in a night, reusing existing WCS solutions:
+```bash
+python workflow_seestar.py 2024-09-01 --no-solve
+```
 
 1. **Scan Nights**: Populate database with target information
    ```bash

@@ -484,6 +484,8 @@
             
             let className = '';
             if (value === 'ready') className = 'status-ready';
+            else if (value === 'processing') className = 'status-normal';
+            else if (value === 'completed') className = 'status-ready';
             else if (value === 'validate') className = 'status-validate';
             else if (value === 'nocal') className = 'status-nocal';
             else if (value === 'nocomps') className = 'status-nocomps';

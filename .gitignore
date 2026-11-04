@@ -61,3 +61,6 @@ data
 vsx*
 VSX*
 quick*
+node_modules
+package*
+*.json

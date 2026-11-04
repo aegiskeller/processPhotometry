@@ -5,9 +5,9 @@ Web interface for Wombat Pipeline - Validation & Publishing
 
 from flask import Flask, render_template, jsonify, request, send_file
 from pathlib import Path
+import os
 import sqlite3
 import json
-from datetime import datetime
 from datetime import datetime
 
 app = Flask(__name__)
@@ -16,6 +16,7 @@ app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
 
 # Database path
 DB_PATH = Path(__file__).parent / "wombatpipeline.db"
+DATA_ROOT = Path(os.environ.get('WOMBAT_DATA_ROOT', r'\\Gaslight\d'))
 
 
 def get_db_connection():
@@ -23,6 +24,70 @@ def get_db_connection():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def find_photometry_table(date, target_name, filter_name):
+    """Find a target's transformed or original photometry table."""
+    roots = [DATA_ROOT]
+    if Path.cwd() not in roots:
+        roots.append(Path.cwd())
+
+    for root in roots:
+        table_dir = root / date / 'Light' / target_name / 'Reduced_images'
+        candidates = [
+            table_dir / f'{target_name}_{filter_name}_photometry_transformed.tbl',
+            table_dir / f'{target_name}_{filter_name}_photometry.tbl',
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+
+    return None
+
+
+def get_sigma_rejected_labels(phot_file, target_name, filter_name):
+    """Return exact FITS labels rejected by the transformation ZP analysis."""
+    zp_log_file = phot_file.parent / f'{target_name}_{filter_name}_photometry_zp.log'
+    rejected_labels = set()
+
+    if not zp_log_file.is_file():
+        return rejected_labels
+
+    try:
+        with open(zp_log_file, 'r') as log_file:
+            for line in log_file:
+                if line.startswith('#') or 'REJECTED' not in line:
+                    continue
+                parts = line.split()
+                if parts:
+                    rejected_labels.add(parts[0])
+    except OSError as error:
+        print(f"Warning: Could not read ZP log file: {error}")
+
+    return rejected_labels
+
+
+def get_rejection_file(date, target_name, filter_name):
+    """Return the persisted validation override file for a target."""
+    return Path(f'rejections_{target_name}_{date}_{filter_name}.json')
+
+
+def load_rejection_state(date, target_name, filter_name):
+    """Load user rejection and pipeline-restoration overrides."""
+    rejection_file = get_rejection_file(date, target_name, filter_name)
+    if not rejection_file.is_file():
+        return set(), set()
+
+    try:
+        with open(rejection_file, 'r') as state_file:
+            state = json.load(state_file)
+        return (
+            set(state.get('rejected_indices', [])),
+            set(state.get('restored_indices', []))
+        )
+    except (OSError, ValueError) as error:
+        print(f"Warning: Could not read rejection state: {error}")
+        return set(), set()
 
 
 @app.route('/')
@@ -39,14 +104,14 @@ def validate():
 
 @app.route('/api/targets/validate')
 def get_validate_targets():
-    """Get list of targets with apphot='validate' status."""
+    """Get targets with completed photometry awaiting validation."""
     conn = get_db_connection()
     cursor = conn.cursor()
     
     cursor.execute('''
         SELECT date, target_name, filter, num_images, submitted
         FROM target
-        WHERE apphot = 'validate'
+        WHERE apphot IN ('completed', 'validate')
         ORDER BY date DESC, target_name
     ''')
     
@@ -67,32 +132,7 @@ def get_validate_targets():
 @app.route('/api/lightcurve/<date>/<target_name>/<filter_name>')
 def get_lightcurve_data(date, target_name, filter_name):
     """Get lightcurve data for plotting."""
-    
-    # Try to find the photometry table in the standard directory structure
-    # Format: D:\{date}\Light\{target_name}\Reduced_images\{target_name}_{filter}_photometry_transformed.tbl
-    
-    # Try multiple possible locations
-    data_roots = [
-        Path('D:/'),
-        Path('C:/Users/Admin/Pictures/SharpCap Captures'),
-        Path.cwd()
-    ]
-    
-    phot_file = None
-    for root in data_roots:
-        # Try with _transformed suffix
-        possible_paths = [
-            root / date / 'Light' / target_name / 'Reduced_images' / f'{target_name}_{filter_name}_photometry_transformed.tbl',
-            root / date / 'Light' / target_name / 'Reduced_images' / f'{target_name}_{filter_name}_photometry.tbl',
-        ]
-        
-        for path in possible_paths:
-            if path.exists():
-                phot_file = path
-                break
-        
-        if phot_file:
-            break
+    phot_file = find_photometry_table(date, target_name, filter_name)
     
     if not phot_file:
         return jsonify({'error': f'Photometry file not found for {target_name} on {date}'}), 404
@@ -108,31 +148,8 @@ def get_lightcurve_data(date, target_name, filter_name):
     auid = result['chart_id'] if result and result['chart_id'] else 'UNKNOWN'
     conn.close()
     
-    # Read ZP log file to get rejection status
-    zp_log_file = phot_file.parent / f'{target_name}_{filter_name}_photometry_zp.log'
-    rejected_indices = set()
-    
-    if zp_log_file.exists():
-        try:
-            with open(zp_log_file, 'r') as f:
-                for line in f:
-                    if line.startswith('#') or line.startswith('Frame') or line.startswith('---'):
-                        continue
-                    if 'REJECTED' in line:
-                        # Extract frame number from filename
-                        # Format: 2025-09-30_19-49-47_V_-10.00_30.00s_0043.fits
-                        parts = line.split()
-                        if parts:
-                            filename = parts[0]
-                            # Extract frame number from filename (last part before .fits)
-                            if '_' in filename:
-                                try:
-                                    frame_num = int(filename.split('_')[-1].replace('.fits', ''))
-                                    rejected_indices.add(frame_num)
-                                except (ValueError, IndexError):
-                                    pass
-        except Exception as e:
-            print(f"Warning: Could not read ZP log file: {e}")
+    sigma_rejected_labels = get_sigma_rejected_labels(phot_file, target_name, filter_name)
+    user_rejected, restored = load_rejection_state(date, target_name, filter_name)
     
     try:
         # Read photometry table
@@ -175,6 +192,8 @@ def get_lightcurve_data(date, target_name, filter_name):
             values = line.strip().split('\t')
             
             try:
+                frame_label = values[col_idx['Label']] if 'Label' in col_idx else str(i)
+                pipeline_rejected = frame_label in sigma_rejected_labels
                 hjd = float(values[col_idx['HJD_UTC']])
                 
                 # T1 data
@@ -186,7 +205,10 @@ def get_lightcurve_data(date, target_name, filter_name):
                     'hjd': hjd,
                     'mag': t1_mag,
                     'err': t1_err,
-                    'rejected': i in rejected_indices
+                    'rejected': (pipeline_rejected and f'T1_{i}' not in restored) or f'T1_{i}' in user_rejected,
+                    'pipeline_rejected': pipeline_rejected,
+                    'user_rejected': f'T1_{i}' in user_rejected,
+                    'restored': f'T1_{i}' in restored
                 })
                 
                 # T2 data
@@ -198,7 +220,10 @@ def get_lightcurve_data(date, target_name, filter_name):
                     'hjd': hjd,
                     'mag': t2_mag,
                     'err': t2_err,
-                    'rejected': i in rejected_indices
+                    'rejected': (pipeline_rejected and f'T2_{i}' not in restored) or f'T2_{i}' in user_rejected,
+                    'pipeline_rejected': pipeline_rejected,
+                    'user_rejected': f'T2_{i}' in user_rejected,
+                    'restored': f'T2_{i}' in restored
                 })
                 
             except (ValueError, IndexError) as e:
@@ -269,9 +294,10 @@ def save_rejected_points():
     target_name = data.get('target_name')
     filter_name = data.get('filter')
     rejected_indices = data.get('rejected_indices', [])
+    restored_indices = data.get('restored_indices', [])
     
     # Save to a JSON file for this target
-    rejection_file = Path(f'rejections_{target_name}_{date}_{filter_name}.json')
+    rejection_file = get_rejection_file(date, target_name, filter_name)
     
     with open(rejection_file, 'w') as f:
         json.dump({
@@ -279,6 +305,7 @@ def save_rejected_points():
             'target_name': target_name,
             'filter': filter_name,
             'rejected_indices': rejected_indices,
+            'restored_indices': restored_indices,
             'timestamp': datetime.now().isoformat()
         }, f, indent=2)
     
@@ -294,28 +321,9 @@ def rebuild_aavso_report():
     target_name = data.get('target_name')
     filter_name = data.get('filter')
     rejected_indices = set(data.get('rejected_indices', []))
+    restored_indices = set(data.get('restored_indices', []))
     
-    # Find the photometry table using same logic as lightcurve endpoint
-    data_roots = [
-        Path('D:/'),
-        Path('C:/Users/Admin/Pictures/SharpCap Captures'),
-        Path.cwd()
-    ]
-    
-    phot_file = None
-    for root in data_roots:
-        possible_paths = [
-            root / date / 'Light' / target_name / 'Reduced_images' / f'{target_name}_{filter_name}_photometry_transformed.tbl',
-            root / date / 'Light' / target_name / 'Reduced_images' / f'{target_name}_{filter_name}_photometry.tbl',
-        ]
-        
-        for path in possible_paths:
-            if path.exists():
-                phot_file = path
-                break
-        
-        if phot_file:
-            break
+    phot_file = find_photometry_table(date, target_name, filter_name)
     
     if not phot_file:
         return jsonify({'error': f'Photometry file not found for {target_name} on {date}'}), 404
@@ -332,29 +340,7 @@ def rebuild_aavso_report():
     chart_id = result['chart_id'] if result and result['chart_id'] else 'UNKNOWN'
     conn.close()
     
-    # Read ZP log file to get sigma-clipped rejection status
-    zp_log_file = phot_file.parent / f'{target_name}_{filter_name}_photometry_zp.log'
-    sigma_rejected_indices = set()
-    
-    if zp_log_file.exists():
-        try:
-            with open(zp_log_file, 'r') as f:
-                for line in f:
-                    if line.startswith('#') or line.startswith('Frame') or line.startswith('---'):
-                        continue
-                    if 'REJECTED' in line:
-                        # Extract frame number from filename
-                        parts = line.split()
-                        if parts:
-                            filename = parts[0]
-                            if '_' in filename:
-                                try:
-                                    frame_num = int(filename.split('_')[-1].replace('.fits', ''))
-                                    sigma_rejected_indices.add(frame_num)
-                                except (ValueError, IndexError):
-                                    pass
-        except Exception as e:
-            print(f"Warning: Could not read ZP log file: {e}")
+    sigma_rejected_labels = get_sigma_rejected_labels(phot_file, target_name, filter_name)
     
     try:
         # Read photometry table
@@ -392,15 +378,14 @@ def rebuild_aavso_report():
                 if not line.strip():
                     continue
                 
-                # Skip if rejected by sigma clipping
-                if i in sigma_rejected_indices:
+                values = line.strip().split('\t')
+
+                frame_label = values[col_idx['Label']] if 'Label' in col_idx else str(i)
+                if frame_label in sigma_rejected_labels and f'T1_{i}' not in restored_indices:
                     continue
-                
-                # Skip if rejected by user in GUI
+
                 if f'T1_{i}' in rejected_indices:
                     continue
-                
-                values = line.strip().split('\t')
                 
                 try:
                     hjd = float(values[col_idx['HJD_UTC']])
@@ -425,13 +410,16 @@ def rebuild_aavso_report():
                 except (ValueError, IndexError, KeyError):
                     continue
         
-        total_rejected = len(sigma_rejected_indices) + len(rejected_indices)
+        restored_observations = len({key.split('_', 1)[1] for key in restored_indices})
+        sigma_rejected_count = max(0, len(sigma_rejected_labels) - restored_observations)
+        total_rejected = sigma_rejected_count + len(rejected_indices)
         return jsonify({
             'success': True, 
             'file': str(output_file), 
             'points_included': points_written,
-            'sigma_rejected': len(sigma_rejected_indices),
+            'sigma_rejected': sigma_rejected_count,
             'user_rejected': len(rejected_indices),
+            'restored': restored_observations,
             'total_rejected': total_rejected
         })
         
@@ -622,6 +610,7 @@ if __name__ == '__main__':
     print("Starting Wombat Pipeline Web Interface")
     print("=" * 60)
     print(f"Database: {DB_PATH}")
+    print(f"Data root: {DATA_ROOT}")
     print("Navigate to: http://localhost:5000")
     print("=" * 60)
     app.run(host='127.0.0.1', port=5000, debug=False)

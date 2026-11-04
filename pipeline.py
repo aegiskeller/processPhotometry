@@ -28,6 +28,7 @@ try:
     from photutils.detection import DAOStarFinder
     from photutils.background import MMMBackground, MADStdBackgroundRMS
     from photutils.aperture import CircularAperture, CircularAnnulus, aperture_photometry
+    from photutils.centroids import centroid_quadratic
     PHOTUTILS_AVAILABLE = True
 except ImportError:
     PHOTUTILS_AVAILABLE = False
@@ -60,6 +61,7 @@ class WombatPipeline:
         self.dry_run = dry_run
         self.max_workers = max_workers if max_workers else os.cpu_count()
         self.fov_height = None  # Field of view height in arcminutes (image scale)
+        self.cloud_sigma = 3.0  # Sigma threshold for cloud-frame rejection
         
         if self.dry_run:
             print("="*60)
@@ -128,9 +130,16 @@ class WombatPipeline:
                 fov_deg REAL,
                 error_message TEXT,
                 timestamp TEXT,
+                quality_flag TEXT DEFAULT NULL,
                 PRIMARY KEY (date, target_name, filter, filename)
             )
         ''')
+
+        # Migration: add quality_flag column to existing databases that don't have it
+        try:
+            cursor.execute('ALTER TABLE wcs ADD COLUMN quality_flag TEXT DEFAULT NULL')
+        except Exception:
+            pass  # Column already exists
         
         self.conn.commit()
         print(f"Database setup complete: {self.db_path}")
@@ -369,6 +378,20 @@ class WombatPipeline:
         print(f"    Created master flat: {mflat_path.name}")
         return True
         
+    def _upsert_cal(self, cursor, night_name, cal_type, filter_name, num_images):
+        """Insert or update a calibration record only if it doesn't already exist with the same count."""
+        cursor.execute('SELECT num_images FROM cal WHERE date=? AND cal_type=? AND (filter=? OR (filter IS NULL AND ? IS NULL))',
+                       (night_name, cal_type, filter_name, filter_name))
+        existing = cursor.fetchone()
+        if existing and existing[0] == num_images:
+            print(f"  {cal_type} ({filter_name}) calibration already recorded: {num_images} images (skipping)")
+        else:
+            cursor.execute('''
+                INSERT OR REPLACE INTO cal (date, cal_type, filter, num_images)
+                VALUES (?, ?, ?, ?)
+            ''', (night_name, cal_type, filter_name, num_images))
+            print(f"  {'Updated' if existing else 'Added'} {cal_type} ({filter_name}) calibration: {num_images} images")
+
     def process_night(self, night_dir):
         """
         Process a single night directory.
@@ -404,11 +427,17 @@ class WombatPipeline:
                 if self.dry_run:
                     print(f"  [DRY RUN] Would add Bias calibration: {num_bias} images")
                 else:
-                    cursor.execute('''
-                        INSERT OR REPLACE INTO cal (date, cal_type, filter, num_images)
-                        VALUES (?, ?, ?, ?)
-                    ''', (night_name, 'Bias', None, num_bias))
-                    print(f"  Added Bias calibration: {num_bias} images")
+                    cursor.execute('SELECT num_images FROM cal WHERE date=? AND cal_type=? AND filter IS NULL',
+                                   (night_name, 'Bias'))
+                    existing = cursor.fetchone()
+                    if existing and existing[0] == num_bias:
+                        print(f"  Bias calibration already recorded: {num_bias} images (skipping)")
+                    else:
+                        cursor.execute('''
+                            INSERT OR REPLACE INTO cal (date, cal_type, filter, num_images)
+                            VALUES (?, ?, ?, ?)
+                        ''', (night_name, 'Bias', None, num_bias))
+                        print(f"  {'Updated' if existing else 'Added'} Bias calibration: {num_bias} images")
                 
                 # Create master bias if needed
                 self.create_master_bias(bias_dir)
@@ -433,11 +462,7 @@ class WombatPipeline:
                             if self.dry_run:
                                 print(f"  [DRY RUN] Would add Flat{filter_name} calibration: {num_flats} images")
                             else:
-                                cursor.execute('''
-                                    INSERT OR REPLACE INTO cal (date, cal_type, filter, num_images)
-                                    VALUES (?, ?, ?, ?)
-                                ''', (night_name, 'Flat', filter_name, num_flats))
-                                print(f"  Added Flat{filter_name} calibration: {num_flats} images")
+                                self._upsert_cal(cursor, night_name, 'Flat', filter_name, num_flats)
                             
                             # Create master flat if needed (use the subdirectory path)
                             filter_subdir = flat_wizard_dir / f"Flat{filter_name}"
@@ -455,11 +480,7 @@ class WombatPipeline:
                                     if self.dry_run:
                                         print(f"  [DRY RUN] Would add Flat{filter_name} calibration: {num_flats} images")
                                     else:
-                                        cursor.execute('''
-                                            INSERT OR REPLACE INTO cal (date, cal_type, filter, num_images)
-                                            VALUES (?, ?, ?, ?)
-                                        ''', (night_name, 'Flat', filter_name, num_flats))
-                                        print(f"  Added Flat{filter_name} calibration: {num_flats} images")
+                                        self._upsert_cal(cursor, night_name, 'Flat', filter_name, num_flats)
                                     
                                     # Create master flat if needed
                                     self.create_master_flat(filter_subdir, filter_name)
@@ -477,11 +498,7 @@ class WombatPipeline:
                             if self.dry_run:
                                 print(f"  [DRY RUN] Would add Flat{filter_name} calibration: {num_flats} images")
                             else:
-                                cursor.execute('''
-                                    INSERT OR REPLACE INTO cal (date, cal_type, filter, num_images)
-                                    VALUES (?, ?, ?, ?)
-                                ''', (night_name, 'Flat', filter_name, num_flats))
-                                print(f"  Added Flat{filter_name} calibration: {num_flats} images")
+                                self._upsert_cal(cursor, night_name, 'Flat', filter_name, num_flats)
                             
                             # Create master flat if needed
                             filter_subdir = flat_dir / f"Flat{filter_name}"
@@ -499,11 +516,7 @@ class WombatPipeline:
                                     if self.dry_run:
                                         print(f"  [DRY RUN] Would add Flat{filter_name} calibration: {num_flats} images")
                                     else:
-                                        cursor.execute('''
-                                            INSERT OR REPLACE INTO cal (date, cal_type, filter, num_images)
-                                            VALUES (?, ?, ?, ?)
-                                        ''', (night_name, 'Flat', filter_name, num_flats))
-                                        print(f"  Added Flat{filter_name} calibration: {num_flats} images")
+                                        self._upsert_cal(cursor, night_name, 'Flat', filter_name, num_flats)
                                     
                                     # Create master flat if needed
                                     self.create_master_flat(filter_subdir, filter_name)
@@ -718,6 +731,32 @@ class WombatPipeline:
             print(f"    Error calibrating {science_path.name}: {e}")
             return False
             
+    # Known telescope FOV heights in degrees, keyed by TELESCOP header value
+    TELESCOPE_FOV = {
+        'Wombat': 0.42,
+        # Add more telescopes here as needed, e.g.:
+        # 'MyScopeA': 1.0,
+        # 'MyScopeB': 2.0,
+    }
+
+    def get_fov_from_fits(self, fits_file):
+        """
+        Read the TELESCOP keyword from a FITS header and return the known FOV
+        height in degrees, or None if not recognised.
+        """
+        try:
+            with fits.open(fits_file) as hdul:
+                telescop = hdul[0].header.get('TELESCOP', '').strip()
+            if telescop in self.TELESCOPE_FOV:
+                fov = self.TELESCOPE_FOV[telescop]
+                print(f"    Telescope '{telescop}' recognised — using FOV {fov}°")
+                return fov
+            elif telescop:
+                print(f"    Warning: Telescope '{telescop}' not in FOV lookup table — ASTAP will auto-detect FOV")
+        except Exception as e:
+            print(f"    Warning: Could not read TELESCOP from FITS header: {e}")
+        return None
+
     def plate_solve_astap(self, fits_file, fov_attempts=None, fov_height=None):
         """
         Plate solve a FITS file using ASTAP.
@@ -725,13 +764,18 @@ class WombatPipeline:
         Args:
             fits_file: Path to FITS file
             fov_attempts: List of search radius values to try in degrees (default: [10, 30])
-            fov_height: Field of view height in arcminutes (image scale). If None, ASTAP auto-detects.
+            fov_height: Field of view height in degrees. If None, looks up from TELESCOP header, then ASTAP auto-detects.
             
         Returns:
             Dictionary with solution info
         """
         if fov_attempts is None:
             fov_attempts = [10, 30]  # Search radius attempts
+
+        # If no FOV override provided, try to determine from FITS TELESCOP header
+        if fov_height is None:
+            fov_height = self.get_fov_from_fits(fits_file)
+
         if self.dry_run:
             print(f"    [DRY RUN] Would attempt plate solving with ASTAP for: {fits_file.name}")
             return {
@@ -818,6 +862,40 @@ class WombatPipeline:
             'timestamp': datetime.now().isoformat()
         }
         
+    @staticmethod
+    def _normalise_target_name(target_name):
+        """Return a list of name variants to try against VSX.
+
+        Handles known directory-naming conventions that differ from the VSX
+        catalogue name, for example:
+
+          ``G5586.00371``  →  ``GSC 05586-00371``
+                    ``AACon``        →  ``AA Con``
+
+        The original name is always included as the first attempt so that
+        targets that are already in the correct VSX format succeed immediately.
+        """
+        import re
+        variants = [target_name]
+
+        # G<5-digit-group>.<5-digit-star>  →  GSC <5-digit-group>-<5-digit-star>
+        m = re.fullmatch(r'G(\d{4,5})\.(\d{1,5})', target_name)
+        if m:
+            group = m.group(1).zfill(5)
+            star  = m.group(2).zfill(5)
+            gsc_name = f'GSC {group}-{star}'
+            if gsc_name not in variants:
+                variants.append(gsc_name)
+
+        # Compact variable designation plus constellation abbreviation.
+        m = re.fullmatch(r'([A-Z]{2})([A-Z][a-z]{2})', target_name)
+        if m:
+            spaced_name = f'{m.group(1)} {m.group(2)}'
+            if spaced_name not in variants:
+                variants.append(spaced_name)
+
+        return variants
+
     def query_vsx(self, target_name):
         """
         Query AAVSO VSX for target information.
@@ -829,10 +907,30 @@ class WombatPipeline:
             Dictionary with target info or None if not found
         """
         import xml.etree.ElementTree as ET
-        
+
+        name_variants = self._normalise_target_name(target_name)
+
+        for attempt_name in name_variants:
+            result = self._query_vsx_single(attempt_name)
+            if result is not None:
+                if attempt_name != target_name:
+                    print(f"    (Resolved '{target_name}' → '{attempt_name}' in VSX)")
+                return result
+
+        print(f"    ✗ Target not found in VSX (tried: {', '.join(name_variants)})")
+        return None
+
+    def _query_vsx_single(self, target_name):
+        """Perform a single VSX API lookup for *target_name*.
+
+        Returns the info dict on success, None if not found or on error
+        (does not print a "not found" message — the caller does that).
+        """
+        import xml.etree.ElementTree as ET
+
         try:
             # VSX API endpoint - returns XML by default
-            url = "https://www.aavso.org/vsx/index.php"
+            url = "https://vsx.aavso.org/index.php"
             params = {
                 'view': 'api.object',
                 'ident': target_name
@@ -926,7 +1024,7 @@ class WombatPipeline:
         except Exception as e:
             print(f"    Error querying VSX for {target_name}: {e}")
             return None
-            
+
     def calculate_time_and_airmass(self, fits_file, target_ra, target_dec, observatory_location=None):
         """
         Calculate observation time (JD, HJD) and airmass from FITS header.
@@ -1059,24 +1157,31 @@ class WombatPipeline:
         """
         try:
             # VSP API endpoint
-            url = "https://www.aavso.org/apps/vsp/api/chart/"
+            url = "https://apps.aavso.org/vsp/api/chart/"
             
+            # Preserve the caller-provided FOV value as-is. The VSP endpoint
+            # expects the chart field size in arcminutes, and the pipeline
+            # already tracks this value in arcminutes from FITS/WCS metadata.
+            fov_value = fov_arcmin if fov_arcmin is not None else 1.0
+
             params = {
-                'format': 'json',
-                'ra': target_ra,
-                'dec': target_dec,
-                'fov': fov_arcmin,
-                'maglimit': 16.0  # Magnitude limit (required parameter)
+                'fov': fov_value,
+                'maglimit': 14.5
             }
-            
-            # Optional: add star name if provided
+
             if target_name:
-                # Note: star name parameter not required, coordinates are primary
-                pass
+                params['star'] = self._normalise_target_name(target_name)[-1]
+            else:
+                params['ra'] = target_ra
+                params['dec'] = target_dec
             
             print(f"    Querying VSP for comparison stars...")
-            
-            response = requests.get(url, params=params, timeout=30)
+
+            headers = {
+                'Accept': 'application/json',
+                'User-Agent': 'WombatPipeline/1.0'
+            }
+            response = requests.get(url, params=params, headers=headers, timeout=60)
             
             if response.status_code == 200:
                 data = response.json()
@@ -1096,8 +1201,11 @@ class WombatPipeline:
                             ra_decimal = (float(ra_parts[0]) + float(ra_parts[1]) / 60 + float(ra_parts[2]) / 3600) * 15
                             
                             # Parse Dec (DD:MM:SS.S)
+                            # Must derive sign from the string, not from float(dec_parts[0]),
+                            # because -00° parses as -0.0 which compares equal to +0.0 and
+                            # drops the minus sign when displayed.
                             dec_parts = dec_str.split(':')
-                            dec_sign = -1 if dec_parts[0].startswith('-') else 1
+                            dec_sign = -1 if dec_str.startswith('-') else 1
                             dec_decimal = dec_sign * (abs(float(dec_parts[0])) + float(dec_parts[1]) / 60 + float(dec_parts[2]) / 3600)
                         except (ValueError, IndexError):
                             print(f"      Warning: Could not parse coordinates for star {star.get('auid')}")
@@ -1255,9 +1363,11 @@ class WombatPipeline:
         
         try:
             # Get variable star properties
-            var_ra = vsx_info.get('ra_deg', vsx_info.get('ra', 0))
-            var_dec = vsx_info.get('dec_deg', vsx_info.get('dec', 0))
-            var_mag = (vsx_info.get('mag_max', 12.0) + vsx_info.get('mag_min', 12.0)) / 2.0  # Mean magnitude
+            var_ra = vsx_info.get('ra_deg') or vsx_info.get('ra') or 0
+            var_dec = vsx_info.get('dec_deg') or vsx_info.get('dec') or 0
+            mag_max = vsx_info.get('mag_max') or 12.0
+            mag_min = vsx_info.get('mag_min') or 12.0
+            var_mag = (mag_max + mag_min) / 2.0  # Mean magnitude
             
             mag_key = f'mag_{filter_name.lower()}'
             
@@ -1392,6 +1502,7 @@ class WombatPipeline:
             # Photometry results for all images
             phot_table_rows = []
             
+            _gain_logged = False  # Print gain/readnoise once per target
             for img_num, fits_file in enumerate(sorted(fits_files), 1):
                 print(f"    Processing {img_num}/{len(fits_files)}: {fits_file.name}")
                 
@@ -1454,11 +1565,61 @@ class WombatPipeline:
                         for star in all_stars:
                             label = star['label']
                             
-                            # Convert RA/Dec to pixel coordinates
+                            # Convert RA/Dec to pixel coordinates via WCS (initial position)
                             pixel_coords = wcs.world_to_pixel_values(star['ra'], star['dec'])
-                            x, y = pixel_coords[0], pixel_coords[1]
+                            x_wcs, y_wcs = float(pixel_coords[0]), float(pixel_coords[1])
+
+                            # Centroid refinement: fit within a box of ~3×FWHM centred on
+                            # the WCS position.  Fall back to the WCS position if the fit
+                            # fails or the centroid wanders more than one FWHM away.
+                            CENTROID_BOX = max(int(aperture_params['fwhm'] * 3), 9)
+                            half = CENTROID_BOX // 2
+                            x0, y0 = int(round(x_wcs)), int(round(y_wcs))
+                            x_lo = max(x0 - half, 0)
+                            x_hi = min(x0 + half + 1, data.shape[1])
+                            y_lo = max(y0 - half, 0)
+                            y_hi = min(y0 + half + 1, data.shape[0])
+                            centroid_ok = False
+                            x, y = x_wcs, y_wcs  # default
+                            if x_hi > x_lo and y_hi > y_lo:
+                                try:
+                                    import warnings
+                                    cutout_c = data[y_lo:y_hi, x_lo:x_hi].copy()
+                                    # Subtract a simple background estimate so faint stars
+                                    # don't get pulled toward the box edge
+                                    cutout_c -= np.median(cutout_c)
+                                    with warnings.catch_warnings():
+                                        warnings.filterwarnings(
+                                            'ignore',
+                                            message='.*quadratic fit does not have a maximum.*',
+                                            module='photutils'
+                                        )
+                                        warnings.filterwarnings(
+                                            'ignore',
+                                            message='.*maximum value is at the edge.*',
+                                            module='photutils'
+                                        )
+                                        cx, cy = centroid_quadratic(cutout_c)
+                                    # Reject if the fit landed on the cutout edge (no real
+                                    # quadratic maximum was found — photutils returns the
+                                    # edge pixel position in that case)
+                                    cutout_h, cutout_w = cutout_c.shape
+                                    at_edge = (cx < 0.5 or cx > cutout_w - 1.5 or
+                                               cy < 0.5 or cy > cutout_h - 1.5)
+                                    if at_edge:
+                                        raise ValueError("centroid at cutout edge")
+                                    # cx, cy are relative to the cutout origin
+                                    x_cen = x_lo + cx
+                                    y_cen = y_lo + cy
+                                    # Accept only if centroid is within 1 FWHM of WCS pos
+                                    shift = np.hypot(x_cen - x_wcs, y_cen - y_wcs)
+                                    if shift <= aperture_params['fwhm']:
+                                        x, y = x_cen, y_cen
+                                        centroid_ok = True
+                                except Exception:
+                                    pass  # fall through to WCS position
                             
-                            # Create apertures
+                            # Create apertures at (possibly refined) position
                             position = [(x, y)]
                             aperture = CircularAperture(position, r=aperture_params['aperture_radius'])
                             annulus = CircularAnnulus(position, 
@@ -1479,17 +1640,30 @@ class WombatPipeline:
                             # Simplified error model - should include gain, readnoise from header
                             gain = header.get('GAIN', 1.0)
                             readnoise = header.get('RDNOISE', 5.0)
-                            
+                            if not _gain_logged:
+                                print(f"      Camera: GAIN={gain} e-/ADU, RDNOISE={readnoise} e-  "
+                                      f"(aperture r={aperture_params['aperture_radius']:.0f}px, "
+                                      f"annulus {aperture_params['annulus_inner']:.0f}-"
+                                      f"{aperture_params['annulus_outer']:.0f}px, "
+                                      f"FWHM={aperture_params['fwhm']:.2f}px)")
+                                _gain_logged = True
+
                             # Error in source flux
                             n_pix_source = aperture.area
                             n_pix_sky = annulus.area
-                            
+
+                            # Standard CCD photometric error formula (Merline & Howell 1995)
+                            # All terms in ADU; gain in e-/ADU; readnoise in electrons.
+                            # σ² = N_src/g + n_pix*(1 + n_pix/n_sky)*(sky_per_pix/g + (ron/g)²)
+                            sky_sampling_factor = 1.0 + n_pix_source / n_pix_sky
+                            ron_adu = readnoise / gain  # readnoise in ADU
                             source_error = np.sqrt(
-                                phot['aperture_sum'][0] / gain +  # Poisson noise in source
-                                n_pix_source * readnoise**2 +      # Readnoise in source aperture
-                                (n_pix_source / n_pix_sky) * annulus_phot['aperture_sum'][0] / gain +  # Poisson in sky
-                                (n_pix_source / n_pix_sky) * readnoise**2  # Readnoise in sky measurement
-                            ) * gain
+                                max(source_minus_sky, 0.0) / gain +   # Source Poisson (use net counts)
+                                n_pix_source * sky_sampling_factor * (
+                                    sky_per_pixel / gain +             # Sky Poisson per source pixel
+                                    ron_adu ** 2                       # Readnoise per pixel
+                                )
+                            )
                             
                             # Instrumental magnitude
                             if source_minus_sky > 0:
@@ -1517,6 +1691,9 @@ class WombatPipeline:
                             # Store measurements for this star
                             row_data[f'X(IJ)_{label}'] = x
                             row_data[f'Y(IJ)_{label}'] = y
+                            row_data[f'X_WCS_{label}'] = x_wcs   # raw WCS position for comparison
+                            row_data[f'Y_WCS_{label}'] = y_wcs
+                            row_data[f'Centroid_OK_{label}'] = int(centroid_ok)
                             row_data[f'X(FITS)_{label}'] = x + 1  # FITS is 1-indexed
                             row_data[f'Y(FITS)_{label}'] = y + 1
                             row_data[f'RA_{label}'] = star['ra'] / 15.0  # Convert to hours
@@ -1677,14 +1854,18 @@ class WombatPipeline:
             
             # Check if transformed magnitudes are available
             use_transformed = 'V_std_T1' in col_idx and 'V_std_T2' in col_idx
-            
+
             if use_transformed:
                 print(f"    Using transformed standard magnitudes")
                 required_cols.append('V_std_T1')
+                # Use transformed error when available, fall back to instrumental
+                merr_col = 'V_std_Err_T1' if 'V_std_Err_T1' in col_idx else 'Source_AMag_Err_T1'
+                required_cols.append(merr_col)
                 trans_flag = "YES"
             else:
                 print(f"    Using instrumental magnitudes (no transformation available)")
                 required_cols.append('Source_AMag_T1')
+                merr_col = 'Source_AMag_Err_T1'
                 trans_flag = "NO"
             
             missing_cols = [col for col in required_cols if col not in col_idx]
@@ -1767,7 +1948,7 @@ class WombatPipeline:
                         mag = f"{float(values[col_idx['Source_AMag_T1']]):.3f}"
                     
                     # MERR: Target magnitude error (3 decimal places)
-                    merr = f"{float(values[col_idx['Source_AMag_Err_T1']]):.3f}"
+                    merr = f"{float(values[col_idx[merr_col]]):.3f}"
                     
                     # FILT: Filter used
                     filt = filter_used
@@ -1883,7 +2064,7 @@ class WombatPipeline:
             traceback.print_exc()
             return None
     
-    def transform_to_standard_magnitudes(self, photometry_table_file, vsp_matches, color_basis='vi'):
+    def transform_to_standard_magnitudes(self, photometry_table_file, vsp_matches, color_basis='auto'):
         """
         Transform instrumental magnitudes to standard V magnitudes using comparison stars.
         
@@ -1899,14 +2080,41 @@ class WombatPipeline:
             photometry_table_file: Path to .tbl photometry file
             vsp_matches: Dict mapping star labels (T2, C3, C4...) to VSP star data
                         Each entry should have 'bands' with magnitudes
-            color_basis: Color index to use ('bv', 'vi', 'vr')
+            color_basis: Color index to use ('bv', 'vi', 'vr', or 'auto').
+                         'auto' (default) picks whichever index has the most
+                         coverage across the available comparison stars, with
+                         preference order vi > bv > vr when coverage is equal.
             
         Returns:
             Dict with transformation results or None on error
         """
         try:
             import statistics
-            
+
+            # ----------------------------------------------------------------
+            # Auto-select color basis from available VSP photometry
+            # ----------------------------------------------------------------
+            if color_basis == 'auto':
+                coverage = {'vi': 0, 'bv': 0, 'vr': 0}
+                for label, aavso_data in vsp_matches.items():
+                    if label == 'T1':
+                        continue
+                    bands = aavso_data.get('bands', {})
+                    v = bands.get('V')
+                    if v is None:
+                        continue
+                    if bands.get('Ic') or bands.get('I'):
+                        coverage['vi'] += 1
+                    if bands.get('B'):
+                        coverage['bv'] += 1
+                    if bands.get('R'):
+                        coverage['vr'] += 1
+                # Preference order when tied: vi > bv > vr
+                color_basis = max(['vi', 'bv', 'vr'], key=lambda c: coverage[c])
+                print(f"\n    Auto-selected color basis: {color_basis.upper()}  "
+                      f"(coverage: V-I={coverage['vi']}, B-V={coverage['bv']}, V-R={coverage['vr']} stars)")
+            # ----------------------------------------------------------------
+
             print(f"\n    Computing photometric transformation...")
             print(f"    Color basis: {color_basis.upper()}")
             
@@ -2005,12 +2213,18 @@ class WombatPipeline:
                     bands = aavso_data.get('bands', {})
                     std_v_mag = bands.get('V')
                     std_i_mag = bands.get('Ic') or bands.get('I')
-                    
-                    if std_v_mag is None or std_i_mag is None:
+                    std_b_mag = bands.get('B')
+                    std_r_mag = bands.get('R')
+
+                    if std_v_mag is None:
                         continue
-                    
-                    if color_basis == 'vi':
+
+                    if color_basis == 'vi' and std_i_mag is not None:
                         color_index = std_v_mag - std_i_mag
+                    elif color_basis == 'bv' and std_b_mag is not None:
+                        color_index = std_b_mag - std_v_mag
+                    elif color_basis == 'vr' and std_r_mag is not None:
+                        color_index = std_v_mag - std_r_mag
                     else:
                         continue
                     
@@ -2197,41 +2411,128 @@ class WombatPipeline:
             print(f"      RMS residual: {rms:.3f} mag")
             print(f"      Stars used: {unique_stars}")
             
-            # Compute median color from comparison stars for applying to T1 and T2
+            # Compute median color from comparison stars — used for T1 (unknown true color)
             comp_colors = [p['color'] for p in data_points]
             median_color = statistics.median(comp_colors) if comp_colors else 0.0
-            
+
             print(f"      Median comparison color: {median_color:.3f}")
-            
-            # Apply transformation to T1 (variable) and T2 (check star)
+
+            # ----------------------------------------------------------------
+            # Look up T2's own catalog color so we can transform it correctly.
+            # For T1 (variable) we have no known color, so we fall back to
+            # median_color as a proxy.  Using T2's true color avoids a spurious
+            # constant offset in V_std_T2.
+            # ----------------------------------------------------------------
+            t2_color = median_color  # safe default
+            t2_bands = vsp_matches.get('T2', {}).get('bands', {})
+            t2_v = t2_bands.get('V')
+            if t2_v is not None:
+                if color_basis == 'vi':
+                    t2_i = t2_bands.get('Ic') or t2_bands.get('I')
+                    if t2_i is not None:
+                        t2_color = float(t2_v) - float(t2_i)
+                elif color_basis == 'bv':
+                    t2_b = t2_bands.get('B')
+                    if t2_b is not None:
+                        t2_color = float(t2_b) - float(t2_v)
+                elif color_basis == 'vr':
+                    t2_r = t2_bands.get('R')
+                    if t2_r is not None:
+                        t2_color = float(t2_v) - float(t2_r)
+            print(f"      T2 catalog color ({color_basis.upper()}): {t2_color:.3f}")
+
+            # ----------------------------------------------------------------
+            # Build a fast lookup: good data points grouped by frame index.
+            # This is used to compute a per-frame ZP below.
+            # ----------------------------------------------------------------
+            points_by_frame = {}
+            for p in data_points:
+                points_by_frame.setdefault(p['row_idx'], []).append(p)
+
+            # ----------------------------------------------------------------
+            # Apply transformation to T1 and T2 using PER-FRAME zero point.
+            #
+            # The global color coefficient k is an instrument/filter property
+            # that is stable throughout the night.  The zero point, however,
+            # tracks atmospheric transparency and can drift by tenths of a
+            # magnitude during a session.  Applying a single nightly ZP to
+            # each frame independently smuggles that drift into V_std_T2,
+            # producing spurious variability that mimics the transparency
+            # pattern (and therefore often resembles the variable star's curve).
+            #
+            # Instead we compute, for each frame separately:
+            #   ZP_frame = mean(std_V_ci - inst_mag_ci - k * color_ci)
+            # over all good comp stars in that frame.  This absorbs per-frame
+            # transparency changes the same way they affect every star, leaving
+            # V_std_T2 flat (as it should be for a non-variable star).
+            # ----------------------------------------------------------------
             transformed_mags = {'T1': [], 'T2': []}
-            
+            zp_frame_values = []   # for diagnostics
+
             for row_idx, row in enumerate(rows):
-                # Transform T1 using median comparison color
+                # Per-frame zero point from good comp stars in this frame
+                frame_pts = points_by_frame.get(row_idx, [])
+                if frame_pts:
+                    zp_residuals = [p['delta'] - color_coeff * p['color'] for p in frame_pts]
+                    zp_frame = statistics.mean(zp_residuals)
+                    n_comp_frame = len(frame_pts)
+                    # ZP uncertainty = std of residuals / sqrt(N)  (standard error of the mean)
+                    # Use population std; fall back to global rms when only 1 comp star
+                    if n_comp_frame >= 2:
+                        zp_frame_err = statistics.pstdev(zp_residuals) / np.sqrt(n_comp_frame)
+                    else:
+                        zp_frame_err = rms / np.sqrt(max(n_comp_frame, 1))
+                else:
+                    zp_frame = zero_point  # fallback if all comps rejected for this frame
+                    zp_frame_err = rms      # conservative
+                zp_frame_values.append(zp_frame)
+
+                # Transform T1 (variable — use median comp color as proxy)
                 try:
                     t1_inst = float(row['Source_AMag_T1'])
-                    t1_std = t1_inst + zero_point + color_coeff * median_color
+                    t1_inst_err = float(row.get('Source_AMag_Err_T1', 0.0))
+                    t1_std = t1_inst + zp_frame + color_coeff * median_color
+                    # σ²(V_std) = σ²(inst) + σ²(ZP_frame)
+                    # Color-term error omitted: T1 color is unknown so no further
+                    # propagation is possible; ZP already absorbs most of that.
+                    t1_std_err = np.sqrt(t1_inst_err**2 + zp_frame_err**2)
                     transformed_mags['T1'].append({
                         'row': row_idx,
                         'inst_mag': t1_inst,
                         'std_mag': t1_std,
+                        'std_err': t1_std_err,
+                        'zp_frame': zp_frame,
                         'color_used': median_color
                     })
                 except (KeyError, ValueError, TypeError):
                     pass
-                
-                # Transform T2 using median comparison color
+
+                # Transform T2 (check star — use its own catalog color)
                 try:
                     t2_inst = float(row['Source_AMag_T2'])
-                    t2_std = t2_inst + zero_point + color_coeff * median_color
+                    t2_inst_err = float(row.get('Source_AMag_Err_T2', 0.0))
+                    t2_std = t2_inst + zp_frame + color_coeff * t2_color
+                    # σ²(V_std) = σ²(inst) + σ²(ZP_frame)
+                    # T2 has a known color so the color term is exact — no extra term.
+                    t2_std_err = np.sqrt(t2_inst_err**2 + zp_frame_err**2)
                     transformed_mags['T2'].append({
                         'row': row_idx,
                         'inst_mag': t2_inst,
                         'std_mag': t2_std,
-                        'color_used': median_color
+                        'std_err': t2_std_err,
+                        'zp_frame': zp_frame,
+                        'color_used': t2_color
                     })
                 except (KeyError, ValueError, TypeError):
                     pass
+
+            if zp_frame_values:
+                zp_arr = np.array(zp_frame_values)
+                print(f"      Per-frame ZP: mean={np.mean(zp_arr):.3f}, "
+                      f"σ={np.std(zp_arr):.3f}, "
+                      f"range=[{np.min(zp_arr):.3f}, {np.max(zp_arr):.3f}]")
+                if np.std(zp_arr) > 0.05:
+                    print(f"      ⚠ ZP σ > 0.05 mag — per-frame correction is important for these data")
             
             print(f"    ✓ Transformed {len(transformed_mags['T1'])} T1 measurements")
             print(f"    ✓ Transformed {len(transformed_mags['T2'])} T2 measurements")
@@ -2245,32 +2546,32 @@ class WombatPipeline:
             
             with open(output_file, 'w') as f:
                 # Write header with additional columns
-                new_header = header + ['V_std_T1', 'V_std_T2']
+                new_header = header + ['V_std_T1', 'V_std_Err_T1', 'V_std_T2', 'V_std_Err_T2']
                 f.write('\t'.join(new_header) + '\n')
-                
+
+                # Build index: row_idx -> entry  (avoids O(N²) search)
+                t1_by_row = {e['row']: e for e in transformed_mags['T1']}
+                t2_by_row = {e['row']: e for e in transformed_mags['T2']}
+
                 # Write rows with transformed magnitudes
                 for row_idx, row in enumerate(rows):
-                    # Get transformed mags for this row
-                    t1_std = None
-                    t2_std = None
-                    
-                    for t1_entry in transformed_mags['T1']:
-                        if t1_entry['row'] == row_idx:
-                            t1_std = t1_entry['std_mag']
-                            break
-                    
-                    for t2_entry in transformed_mags['T2']:
-                        if t2_entry['row'] == row_idx:
-                            t2_std = t2_entry['std_mag']
-                            break
-                    
+                    t1_entry = t1_by_row.get(row_idx)
+                    t2_entry = t2_by_row.get(row_idx)
+
+                    t1_std     = t1_entry['std_mag'] if t1_entry else None
+                    t1_std_err = t1_entry['std_err'] if t1_entry else None
+                    t2_std     = t2_entry['std_mag'] if t2_entry else None
+                    t2_std_err = t2_entry['std_err'] if t2_entry else None
+
                     # Write original row values
                     row_values = [row.get(col, '') for col in header]
-                    
-                    # Add transformed magnitudes
-                    row_values.append(f'{t1_std:.6f}' if t1_std is not None else '')
-                    row_values.append(f'{t2_std:.6f}' if t2_std is not None else '')
-                    
+
+                    # Append the four new columns
+                    row_values.append(f'{t1_std:.6f}'     if t1_std     is not None else '')
+                    row_values.append(f'{t1_std_err:.6f}' if t1_std_err is not None else '')
+                    row_values.append(f'{t2_std:.6f}'     if t2_std     is not None else '')
+                    row_values.append(f'{t2_std_err:.6f}' if t2_std_err is not None else '')
+
                     f.write('\t'.join(row_values) + '\n')
             
             print(f"    ✓ Transformed table written: {output_file}")
@@ -2480,6 +2781,33 @@ class WombatPipeline:
                         values.append(str(val))
                 f.write('\t'.join(values) + '\n')
     
+    @staticmethod
+    def _select_reference_star(suitable_stars, image_shape):
+        """Choose a suitable PSF star using normalized distance from image center."""
+        image_height, image_width = image_shape
+        center_x = (image_width - 1) / 2.0
+        center_y = (image_height - 1) / 2.0
+
+        well_focused = [star for star in suitable_stars if 0.3 <= star['sharpness'] <= 0.7]
+        candidates = well_focused or suitable_stars
+
+        def center_loss(star):
+            x_offset = (star['x'] - center_x) / max(center_x, 1.0)
+            y_offset = (star['y'] - center_y) / max(center_y, 1.0)
+            return np.hypot(x_offset, y_offset), -star['peak']
+
+        return min(candidates, key=center_loss)
+
+    @staticmethod
+    def _filter_stars_by_peak_range(stars, min_counts, max_counts):
+        """Select stars from the first populated peak-count range."""
+        peak_ranges = [(min_counts, max_counts), (2000, 5000), (1000, 2000)]
+        for lower, upper in peak_ranges:
+            matching = [star for star in stars if lower <= star['peak'] <= upper]
+            if matching:
+                return matching, (lower, upper)
+        return [], None
+
     def fit_psf_and_determine_aperture(self, fits_file, min_counts=5000, max_counts=30000, force_fwhm=None):
         """
         Find a suitable reference star and measure FWHM using radial profile (AIJ-style).
@@ -2499,6 +2827,7 @@ class WombatPipeline:
                 fwhm = force_fwhm
             else:
                 print(f"    Determining aperture from seeing profile...")
+                print(f"    Seeing reference image: {Path(fits_file).name}")
             
             with fits.open(fits_file) as hdul:
                 data = hdul[0].data.astype(float)
@@ -2518,8 +2847,8 @@ class WombatPipeline:
                     print(f"    ✗ No stars detected in image")
                     return None
                 
-                # Find stars with peak counts in desired range
-                suitable_stars = []
+                # Collect detected stars, then try progressively fainter peak ranges.
+                candidate_stars = []
                 for src in sources:
                     x, y = int(src['xcentroid']), int(src['ycentroid'])
                     
@@ -2531,31 +2860,36 @@ class WombatPipeline:
                     cutout = data[y-2:y+3, x-2:x+3]
                     peak = np.max(cutout) - bkg
                     
-                    if min_counts <= peak <= max_counts:
-                        suitable_stars.append({
+                    candidate_stars.append({
                             'x': x,
                             'y': y,
                             'peak': peak,
                             'flux': src['flux'],
                             'sharpness': src['sharpness']
-                        })
+                    })
+
+                suitable_stars, selected_peak_range = self._filter_stars_by_peak_range(
+                    candidate_stars, min_counts, max_counts
+                )
                 
                 if not suitable_stars:
-                    print(f"    ✗ No stars found with peak counts {min_counts}-{max_counts}")
+                    print(f"    ✗ No stars found with peak counts {min_counts}-{max_counts}, "
+                          "2000-5000, or 1000-2000")
                     return None
+
+                selected_min, selected_max = selected_peak_range
+                if selected_peak_range != (min_counts, max_counts):
+                    print(f"    No stars found with peak counts {min_counts}-{max_counts}; "
+                          f"trying {selected_min}-{selected_max}")
                 
-                # AIJ uses the brightest star with reasonable sharpness (0.3-0.7)
-                # Filter for well-focused stars first
-                well_focused = [s for s in suitable_stars if 0.3 <= s['sharpness'] <= 0.7]
-                
-                if well_focused:
-                    # Use brightest well-focused star
-                    ref_star = max(well_focused, key=lambda s: s['peak'])
-                else:
-                    # Fallback to brightest star regardless of sharpness
-                    ref_star = max(suitable_stars, key=lambda s: s['peak'])
-                
-                print(f"    Reference star: ({ref_star['x']}, {ref_star['y']}), peak={ref_star['peak']:.0f} counts, sharpness={ref_star['sharpness']:.3f}")
+                ref_star = self._select_reference_star(suitable_stars, data.shape)
+                center_x = (data.shape[1] - 1) / 2.0
+                center_y = (data.shape[0] - 1) / 2.0
+                center_distance = np.hypot(ref_star['x'] - center_x, ref_star['y'] - center_y)
+
+                print(f"    Reference star: ({ref_star['x']}, {ref_star['y']}), "
+                      f"peak={ref_star['peak']:.0f} counts, sharpness={ref_star['sharpness']:.3f}, "
+                      f"distance from center={center_distance:.0f} px")
                 
                 # Extract cutout around star
                 size = 40
@@ -2638,9 +2972,9 @@ class WombatPipeline:
                     
                     print(f"    Seeing profile: FWHM={fwhm:.2f} pixels")
                     
-                    # Check if FWHM is reasonable (2-20 pixels typical range)
-                    if fwhm < 2.0 or fwhm > 20.0:
-                        print(f"    ✗ FWHM outside reasonable range (2-20 pixels)")
+                    # Check if FWHM is reasonable (2-40 pixels)
+                    if fwhm < 2.0 or fwhm > 40.0:
+                        print(f"    ✗ FWHM outside reasonable range (2-40 pixels)")
                         return 'badpsf'
                     
                     # AIJ aperture determination: find where flux drops below cutoff (default 1%)
@@ -2774,10 +3108,33 @@ class WombatPipeline:
                     continue
                     
                 output_file = reduced_dir / science_file.name
-                
-                # Calibrate the frame
-                print(f"  Calibrating: {science_file.name}")
-                if self.calibrate_frame(science_file, bias_path, flat_path, output_file):
+
+                # Check if already WCS solved successfully — skip entirely
+                already_wcs = False
+                if not self.dry_run:
+                    cursor.execute(
+                        'SELECT success FROM wcs WHERE date=? AND target_name=? AND filter=? AND filename=?',
+                        (date, target_name, filter_name, science_file.name)
+                    )
+                    wcs_row = cursor.fetchone()
+                    if wcs_row and wcs_row[0] == 1:
+                        print(f"  Skipping (already WCS solved): {science_file.name}")
+                        processed_count += 1
+                        already_wcs = True
+
+                if already_wcs:
+                    continue
+
+                # Calibrate: skip calibration if reduced file already exists
+                already_calibrated = output_file.exists()
+                if already_calibrated:
+                    print(f"  Calibration already done, proceeding to plate solve: {science_file.name}")
+                    calibration_ok = True
+                else:
+                    print(f"  Calibrating: {science_file.name}")
+                    calibration_ok = self.calibrate_frame(science_file, bias_path, flat_path, output_file)
+
+                if calibration_ok:
                     # Plate solve
                     print(f"  Plate solving: {science_file.name}")
                     solution = self.plate_solve_astap(output_file, fov_height=self.fov_height)
@@ -2803,6 +3160,7 @@ class WombatPipeline:
                             solution.get('error_message'),
                             solution['timestamp']
                         ))
+                        self.conn.commit()  # Commit after each file so progress is preserved
                     
                     if solution['success']:
                         print(f"    ✓ Solved: RA={solution.get('ra_deg', 0):.4f}°, Dec={solution.get('dec_deg', 0):.4f}°")
@@ -2828,8 +3186,7 @@ class WombatPipeline:
                         
                     processed_count += 1
                 else:
-                    print(f"    ✗ Calibration failed")
-            
+                    print(f"    ✗ Calibration failed")            
             # Update target table
             if self.dry_run:
                 print(f"  [DRY RUN] Would update target table with proc_bias={bias_date}, proc_flat={flat_date}")
@@ -2839,10 +3196,144 @@ class WombatPipeline:
                     SET proc_bias = ?, proc_flat = ?
                     WHERE date = ? AND target_name = ? AND filter = ?
                 ''', (bias_date, flat_date, date, target_name, filter_name))
-            
-                self.conn.commit()
+                self.conn.commit()  # Commit target table update
             print(f"  Processed {processed_count}/{len(science_files)} frames")
     
+    def check_wcs_quality(self, nights=None):
+        """Check consistency of WCS plate-solve results per target before Phase 4.
+
+        For each (date, target_name, filter) group that has at least one successful
+        solve, report statistics on num_stars and faintest_mag across all frames.
+        Individual frames that deviate more than OUTLIER_SIGMA standard deviations
+        from the group mean are flagged with quality_flag='outlier' in the wcs table
+        so that Phase 5 can skip them automatically.  All other frames are marked
+        quality_flag='ok'.
+        """
+        import statistics
+
+        # 2-sigma threshold for per-frame outlier flagging
+        OUTLIER_SIGMA = 2.0
+        # CV threshold above which we warn at the group level
+        CV_WARN = 0.20
+
+        cursor = self.conn.cursor()
+
+        if nights:
+            placeholders = ','.join(['?' for _ in nights])
+            cursor.execute(f'''
+                SELECT date, target_name, filter,
+                       COUNT(*) AS n,
+                       AVG(num_stars) AS mean_stars, MIN(num_stars) AS min_stars, MAX(num_stars) AS max_stars,
+                       AVG(faintest_mag) AS mean_mag, MIN(faintest_mag) AS min_mag, MAX(faintest_mag) AS max_mag
+                FROM wcs
+                WHERE success = 1 AND date IN ({placeholders})
+                GROUP BY date, target_name, filter
+                ORDER BY date, target_name, filter
+            ''', nights)
+        else:
+            cursor.execute('''
+                SELECT date, target_name, filter,
+                       COUNT(*) AS n,
+                       AVG(num_stars) AS mean_stars, MIN(num_stars) AS min_stars, MAX(num_stars) AS max_stars,
+                       AVG(faintest_mag) AS mean_mag, MIN(faintest_mag) AS min_mag, MAX(faintest_mag) AS max_mag
+                FROM wcs
+                WHERE success = 1
+                GROUP BY date, target_name, filter
+                ORDER BY date, target_name, filter
+            ''')
+
+        rows = cursor.fetchall()
+
+        if not rows:
+            print("\n[WCS QUALITY] No successfully solved frames found.")
+            return
+
+        print(f"\n{'='*70}")
+        print(f"WCS DATA QUALITY CHECK  ({len(rows)} target/filter combination(s))")
+        print(f"{'='*70}")
+        header = f"{'Date':<12} {'Target':<22} {'Filt':<5} {'N':>4} {'Outliers':>8}  " \
+                 f"{'Stars avg':>9} {'min':>6} {'max':>6}  " \
+                 f"{'FaintMag avg':>12} {'min':>6} {'max':>6}  {'Status'}"
+        print(header)
+        print('-' * len(header))
+
+        total_flagged = 0
+
+        for (date, target_name, filter_name, n,
+             mean_stars, min_stars, max_stars,
+             mean_mag, min_mag, max_mag) in rows:
+
+            # Fetch all per-frame values for this group
+            cursor.execute('''
+                SELECT filename, num_stars, faintest_mag FROM wcs
+                WHERE success = 1 AND date = ? AND target_name = ? AND filter = ?
+            ''', (date, target_name, filter_name))
+            frame_rows = cursor.fetchall()
+
+            stars_vals = [r[1] for r in frame_rows if r[1] is not None]
+            mag_vals   = [r[2] for r in frame_rows if r[2] is not None]
+
+            stars_cv = (statistics.stdev(stars_vals) / mean_stars) if len(stars_vals) > 1 and mean_stars else 0
+            mag_cv   = (statistics.stdev(mag_vals)   / mean_mag)   if len(mag_vals)   > 1 and mean_mag   else 0
+
+            stars_sd = statistics.stdev(stars_vals) if len(stars_vals) > 1 else 0.0
+            mag_sd   = statistics.stdev(mag_vals)   if len(mag_vals)   > 1 else 0.0
+
+            # Tag each frame as 'ok' or 'outlier'
+            outlier_count = 0
+            for filename, ns, fm in frame_rows:
+                is_outlier = False
+                # Flag if num_stars is more than OUTLIER_SIGMA below the mean
+                # (too few stars = clouds/tracking issue)
+                if ns is not None and stars_sd > 0 and (mean_stars - ns) > OUTLIER_SIGMA * stars_sd:
+                    is_outlier = True
+                # Flag if faintest_mag is more than OUTLIER_SIGMA below the mean
+                # (shallower depth = clouds reducing limiting magnitude)
+                if fm is not None and mag_sd > 0 and (mean_mag - fm) > OUTLIER_SIGMA * mag_sd:
+                    is_outlier = True
+                flag = 'outlier' if is_outlier else 'ok'
+                if is_outlier:
+                    outlier_count += 1
+                if not self.dry_run:
+                    cursor.execute('''
+                        UPDATE wcs SET quality_flag = ?
+                        WHERE date = ? AND target_name = ? AND filter = ? AND filename = ?
+                    ''', (flag, date, target_name, filter_name, filename))
+
+            if not self.dry_run:
+                self.conn.commit()
+            total_flagged += outlier_count
+
+            group_warnings = []
+            if stars_cv > CV_WARN:
+                group_warnings.append(f"stars CV={stars_cv:.0%}")
+            if mag_cv > CV_WARN:
+                group_warnings.append(f"mag CV={mag_cv:.0%}")
+            if mean_stars is not None and mean_stars < 10:
+                group_warnings.append("few stars")
+            if outlier_count:
+                group_warnings.append(f"{outlier_count} frame(s) flagged")
+
+            status = "⚠ WARN: " + ", ".join(group_warnings) if group_warnings else "OK"
+
+            stars_avg_str = f"{mean_stars:9.1f}" if mean_stars is not None else f"{'N/A':>9}"
+            min_stars_str = f"{min_stars:6.0f}" if min_stars is not None else f"{'N/A':>6}"
+            max_stars_str = f"{max_stars:6.0f}" if max_stars is not None else f"{'N/A':>6}"
+            mag_avg_str   = f"{mean_mag:12.2f}" if mean_mag   is not None else f"{'N/A':>12}"
+            min_mag_str   = f"{min_mag:6.2f}"   if min_mag    is not None else f"{'N/A':>6}"
+            max_mag_str   = f"{max_mag:6.2f}"   if max_mag    is not None else f"{'N/A':>6}"
+
+            print(f"{date:<12} {target_name:<22} {filter_name:<5} {n:>4} {outlier_count:>8}  "
+                  f"{stars_avg_str} {min_stars_str} {max_stars_str}  "
+                  f"{mag_avg_str} {min_mag_str} {max_mag_str}  {status}")
+
+        print(f"{'='*70}")
+        print(f"Outlier threshold: {OUTLIER_SIGMA:.0f}σ below group mean for num_stars or faintest_mag")
+        print(f"CV warning threshold: {CV_WARN:.0%}  |  Total frames flagged as outlier: {total_flagged}")
+        if total_flagged and not self.dry_run:
+            print(f"  → Flagged frames will be skipped automatically in Phase 5")
+        print(f"{'='*70}\n")
+
     def process_phase4_photometry(self, nights=None):
         """Process Phase 4: VSX queries and comparison star retrieval.
         
@@ -2889,8 +3380,11 @@ class WombatPipeline:
             
             result = cursor.fetchone()
             # Skip if already processed (but allow reprocessing to update check_star_label)
-            # Allow: None, '', 0, 'nocal', 'platesolved', 'ready', 'submitted', 'complete', 'report'
-            if result and result[0] not in [None, '', 0, 'nocal', 'platesolved', 'ready', 'submitted', 'complete', 'report']:
+            # Allow retrying transient VSP failures and targets whose previous
+            # query used an obsolete endpoint or non-canonical target name.
+            retryable_statuses = [None, '', 0, 'nocal', 'platesolved', 'ready', 'novsp', 'nocomps',
+                                  'submitted', 'complete', 'report']
+            if result and result[0] not in retryable_statuses:
                 print(f"  Already processed (apphot={result[0]})")
                 continue
             
@@ -2907,10 +3401,10 @@ class WombatPipeline:
             if not vsx_info:
                 print(f"  ✗ Target not found in VSX")
                 if self.dry_run:
-                    print(f"  [DRY RUN] Would update apphot status to 'nocomps'")
+                    print(f"  [DRY RUN] Would update apphot status to 'novsx'")
                 else:
                     cursor.execute('''
-                        UPDATE target SET apphot = 'nocomps'
+                        UPDATE target SET apphot = 'novsx'
                         WHERE date = ? AND target_name = ? AND filter = ?
                     ''', (date, target_name, filter_name))
                     self.conn.commit()
@@ -2977,7 +3471,7 @@ class WombatPipeline:
                 vsx_info['ra_deg'],
                 vsx_info['dec_deg'],
                 fov,
-                target_name
+                vsx_info.get('name') or target_name
             )
             
             # Extract chart_id from comparison stars
@@ -3044,6 +3538,111 @@ class WombatPipeline:
             if check_star_label:
                 print(f"  Saved check_star_label: {check_star_label}")
     
+    def check_cloudy_frames(self, photometry_table_file, sigma=3.0, max_passes=10):
+        """Remove cloud-affected frames from a photometry table using iterative sigma-clipping
+        on ``tot_C_cnts`` (total comparison-star flux).
+
+        Clouds reduce the received flux, so only the *low* tail is clipped.  The
+        algorithm iterates up to ``max_passes`` times: in each pass it computes the
+        median and standard deviation of the surviving rows and discards any row
+        whose ``tot_C_cnts`` is more than ``sigma`` σ below the median.  Iteration
+        stops as soon as no new rows are removed.
+
+        The table file is rewritten in-place with the surviving rows only.  A
+        per-frame log and a summary are printed.
+
+        Args:
+            photometry_table_file: Path to the .tbl photometry file.
+            sigma: Clipping threshold in units of σ below the median (default 3.0).
+            max_passes: Maximum number of clipping passes (default 10).
+
+        Returns:
+            Tuple (n_kept, n_removed): counts of surviving and removed rows.
+        """
+        path = Path(photometry_table_file)
+        if not path.exists():
+            print(f"    ✗ check_cloudy_frames: file not found: {path}")
+            return None, None
+
+        with open(path, 'r') as f:
+            lines = f.readlines()
+
+        if len(lines) < 2:
+            print(f"    ✗ check_cloudy_frames: table too short ({len(lines)} line(s))")
+            return None, None
+
+        header_line = lines[0]
+        header = header_line.strip().split('\t')
+
+        if 'tot_C_cnts' not in header:
+            print(f"    ⚠ check_cloudy_frames: tot_C_cnts column not found — skipping cloud check")
+            return None, None
+
+        cnt_idx = header.index('tot_C_cnts')
+
+        # Parse data rows — keep them as (raw_line, cnt_value)
+        data_rows = []
+        for line in lines[1:]:
+            parts = line.strip().split('\t')
+            if len(parts) <= cnt_idx:
+                continue
+            try:
+                val = float(parts[cnt_idx])
+            except ValueError:
+                val = float('nan')
+            data_rows.append((line, val))
+
+        n_total = len(data_rows)
+        surviving = list(range(n_total))  # indices into data_rows
+        removed_indices = set()
+
+        print(f"\n    Cloud-frame check on {n_total} rows (σ={sigma}, max {max_passes} passes)…")
+
+        for pass_num in range(1, max_passes + 1):
+            vals = np.array([data_rows[i][1] for i in surviving])
+            if len(vals) == 0:
+                break
+
+            med = float(np.median(vals))
+            std = float(np.std(vals))
+            threshold = med - sigma * std
+
+            newly_removed = [i for i in surviving if data_rows[i][1] < threshold]
+            if not newly_removed:
+                print(f"      Pass {pass_num}: no new outliers — converged (median={med:.1f}, σ={std:.1f}, threshold={threshold:.1f})")
+                break
+
+            for i in newly_removed:
+                removed_indices.add(i)
+                surviving.remove(i)
+                # Determine a label for the frame: grab 'Label' or first column value
+                parts = data_rows[i][0].strip().split('\t')
+                frame_label = parts[0] if parts else f"row {i+1}"
+                print(f"      Pass {pass_num}: removed frame {frame_label!r}  tot_C_cnts={data_rows[i][1]:.1f} < {threshold:.1f}")
+
+            print(f"      Pass {pass_num}: removed {len(newly_removed)} frame(s), {len(surviving)} remaining (median={med:.1f}, σ={std:.1f}, threshold={threshold:.1f})")
+
+        n_removed = len(removed_indices)
+        n_kept = len(surviving)
+
+        if n_removed == 0:
+            print(f"    ✓ Cloud check: no cloudy frames detected ({n_total} frames retained)")
+            return n_kept, 0
+
+        print(f"    ✓ Cloud check: {n_removed} cloudy frame(s) removed, {n_kept} retained")
+
+        if self.dry_run:
+            print(f"    [DRY RUN] Would rewrite {path.name} with {n_kept} rows")
+            return n_kept, n_removed
+
+        # Rewrite the table with only surviving rows
+        kept_lines = [header_line] + [data_rows[i][0] for i in surviving]
+        with open(path, 'w') as f:
+            f.writelines(kept_lines)
+        print(f"    ✓ Rewrote {path.name} ({n_kept} rows)")
+
+        return n_kept, n_removed
+
     def process_phase5_aperture_photometry(self, nights=None):
         """Process Phase 5: Execute aperture photometry on ready targets.
         
@@ -3052,20 +3651,20 @@ class WombatPipeline:
         """
         cursor = self.conn.cursor()
         
-        # Get all targets with apphot = 'ready'
+        # Include stale 'processing' rows so an interrupted run can be resumed.
         if nights:
             placeholders = ','.join(['?' for _ in nights])
             cursor.execute(f'''
                 SELECT DISTINCT date, target_name, filter
                 FROM target
-                WHERE apphot = 'ready' AND date IN ({placeholders})
+                WHERE apphot IN ('ready', 'processing') AND date IN ({placeholders})
                 ORDER BY date, target_name, filter
             ''', nights)
         else:
             cursor.execute('''
                 SELECT DISTINCT date, target_name, filter
                 FROM target
-                WHERE apphot = 'ready'
+                WHERE apphot IN ('ready', 'processing')
                 ORDER BY date, target_name, filter
             ''')
         
@@ -3085,7 +3684,13 @@ class WombatPipeline:
             # Get VSX information (re-query to have all data)
             vsx_info = self.query_vsx(target_name)
             if not vsx_info:
-                print(f"  ✗ Could not retrieve VSX info")
+                print(f"  ✗ Target not found in VSX")
+                if not self.dry_run:
+                    cursor.execute('''
+                        UPDATE target SET apphot = 'novsx'
+                        WHERE date = ? AND target_name = ? AND filter = ?
+                    ''', (date, target_name, filter_name))
+                    self.conn.commit()
                 continue
             
             # Get FITS files
@@ -3113,8 +3718,23 @@ class WombatPipeline:
             if not fits_files:
                 print(f"  ✗ No FITS files found")
                 continue
-            
-            print(f"  Found {len(fits_files)} images")
+
+            # Exclude frames flagged as outliers by check_wcs_quality()
+            cursor.execute('''
+                SELECT filename FROM wcs
+                WHERE date = ? AND target_name = ? AND filter = ? AND quality_flag = 'outlier'
+            ''', (date, target_name, filter_name))
+            outlier_basenames = {row[0] for row in cursor.fetchall()}
+            if outlier_basenames:
+                before = len(fits_files)
+                fits_files = [f for f in fits_files if f.name not in outlier_basenames]
+                print(f"  Excluded {before - len(fits_files)} outlier frame(s) (quality_flag='outlier')")
+
+            if not fits_files:
+                print(f"  ✗ All frames excluded as outliers — skipping target")
+                continue
+
+            print(f"  Found {len(fits_files)} images ({len(outlier_basenames)} outlier(s) excluded)" if outlier_basenames else f"  Found {len(fits_files)} images")
             
             # Get FOV and retrieve comparison stars
             sample_fits = fits_files[0]
@@ -3127,7 +3747,7 @@ class WombatPipeline:
                 vsx_info['ra_deg'],
                 vsx_info['dec_deg'],
                 fov,
-                target_name
+                vsx_info.get('name') or target_name
             )
             
             if not comp_stars or comp_stars == 'novsp':
@@ -3157,12 +3777,13 @@ class WombatPipeline:
             
             # Measure seeing profile for aperture sizing
             aperture_params = self.fit_psf_and_determine_aperture(sample_fits)
-            if not aperture_params:
+            if not aperture_params or not isinstance(aperture_params, dict):
                 print(f"  ✗ Could not determine aperture parameters")
                 continue
             
             # Perform aperture photometry
             output_file = light_dir / f"{target_name}_{filter_name}_photometry.tbl"
+            self.update_target_status(date, target_name, filter_name, 'processing')
             result_file = self.perform_aperture_photometry(
                 fits_files,
                 stars_dict,
@@ -3174,7 +3795,15 @@ class WombatPipeline:
             
             if result_file:
                 print(f"  ✓ Photometry complete: {result_file.name}")
-                
+
+                # ── Cloud-frame rejection ────────────────────────────────────
+                n_kept, n_cloud = self.check_cloudy_frames(result_file, sigma=self.cloud_sigma)
+                if n_kept is not None and n_kept == 0:
+                    print(f"  ✗ All frames removed by cloud check — skipping target")
+                    self.update_target_status(date, target_name, filter_name, 'ready')
+                    continue
+                # ────────────────────────────────────────────────────────────
+
                 # Create VSP matches dict for transformation
                 vsp_matches = {}
                 # Add T1 (variable star) with VSX info
@@ -3211,7 +3840,7 @@ class WombatPipeline:
                 transform_result = self.transform_to_standard_magnitudes(
                     result_file,
                     vsp_matches,
-                    color_basis='vi'  # Use V-I color by default
+                    color_basis='auto'  # Auto-select best available color index
                 )
                 
                 if transform_result and transform_result.get('success'):
@@ -3220,15 +3849,10 @@ class WombatPipeline:
                 else:
                     print(f"  ⚠ Transformation failed, AAVSO report will use instrumental magnitudes")
                 
-                # Update database status to 'validate' - ready for validation
-                if not self.dry_run:
-                    cursor.execute('''
-                        UPDATE target SET apphot = 'validate'
-                        WHERE date = ? AND target_name = ? AND filter = ?
-                    ''', (date, target_name, filter_name))
-                    self.conn.commit()
+                self.update_target_status(date, target_name, filter_name, 'completed')
             else:
                 print(f"  ✗ Photometry failed")
+                self.update_target_status(date, target_name, filter_name, 'ready')
     
     def process_phase6_aavso_reports(self, obscode='KSCA', date_type='HJD', obstype='CCD', notes='', nights=None):
         """Process Phase 6: Generate AAVSO extended format reports from photometry tables.
@@ -3248,14 +3872,14 @@ class WombatPipeline:
             cursor.execute(f'''
                 SELECT DISTINCT date, target_name, filter
                 FROM target
-                WHERE apphot IN ('ready', 'validate', 'complete', 'report', 'submitted') AND date IN ({placeholders})
+                WHERE apphot IN ('ready', 'completed', 'validate', 'complete', 'report', 'submitted') AND date IN ({placeholders})
                 ORDER BY date, target_name, filter
             ''', nights)
         else:
             cursor.execute('''
                 SELECT DISTINCT date, target_name, filter
                 FROM target
-                WHERE apphot IN ('ready', 'validate', 'complete', 'report', 'submitted')
+                WHERE apphot IN ('ready', 'completed', 'validate', 'complete', 'report', 'submitted')
                 ORDER BY date, target_name, filter
             ''')
         
@@ -3350,7 +3974,7 @@ class WombatPipeline:
                 print(f"  ✗ AAVSO report generation failed")
         
     def run(self, phase3_only=False, phase4_only=False, phase5_only=False, phase6_only=False, 
-            obscode='KSCA', scan_only=False, nights_limit=None):
+            obscode='KSCA', scan_only=False, wcs_only=False, nights_limit=None):
         """
         Main pipeline execution.
         
@@ -3360,6 +3984,8 @@ class WombatPipeline:
             phase5_only: If True, skip phases 1-4 and only process aperture photometry
             phase6_only: If True, skip phases 1-5 and only generate AAVSO reports
             obscode: AAVSO observer code for reports (default: KSCA)
+            scan_only: If True, stop after phases 1 & 2 (directory scan and calibration)
+            wcs_only: If True, stop after phase 3 (plate solving)
         """
         print(f"Starting Wombat Pipeline")
         print(f"Data directory: {self.data_dir}")
@@ -3393,6 +4019,7 @@ class WombatPipeline:
             self.process_phase5_aperture_photometry(nights=night_names)
         elif phase4_only:
             # Skip everything and just do Phase 4
+            self.check_wcs_quality(nights=night_names)
             self.process_phase4_photometry(nights=night_names)
         elif phase3_only:
             # Skip phases 1 & 2, only process science targets (Phase 3)
@@ -3436,8 +4063,18 @@ class WombatPipeline:
             
             # Phase 3: Process science targets (only for nights we just scanned)
             self.process_science_targets(night_names)
-            
-            # Phase 4: Photometry setup
+
+            if wcs_only:
+                print("\n" + "="*60)
+                print("Phase 3: Plate solving complete!")
+                print("="*60)
+                print("\n[WCS ONLY MODE] Stopping after plate solving.")
+                print("Use without --wcs-only to continue with photometry.")
+                self.print_summary()
+                return
+
+            # Phase 4: Photometry setup (preceded by data quality check)
+            self.check_wcs_quality(nights=night_names)
             self.process_phase4_photometry(nights=night_names)
             
             # Phase 5: Aperture photometry
@@ -3469,6 +4106,91 @@ class WombatPipeline:
             else:
                 print(f"  {date} - {cal_type}: {num} images")
                 
+    def reset_to_phase(self, phase, nights=None):
+        """Reset database state so the pipeline can be re-run from the given phase.
+
+        Phase 4 — resets VSX/VSP lookup fields so Phase 4 will re-run:
+                   clears chart_id, variable_auid, check_star_label and sets
+                   apphot back to 'platesolved' for any target that has WCS.
+        Phase 5 — sets apphot back to 'ready' for targets currently at
+                   'validate' (or later non-terminal states) so Phase 5 will
+                   re-run photometry.
+        Phase 6 — sets apphot back to 'validate' for targets currently at
+                   'submitted'/'complete'/'report' so Phase 6 will regenerate
+                   AAVSO reports.
+
+        Args:
+            phase: Integer 4, 5, or 6.
+            nights: Optional list of night date strings to limit the reset.
+                    If None, all nights in the database are affected.
+        """
+        if phase not in (4, 5, 6):
+            print(f"  ✗ --reset-phase only supports phases 4, 5, or 6 (got {phase})")
+            return
+
+        cursor = self.conn.cursor()
+
+        # Build optional night filter fragment
+        if nights:
+            placeholders = ','.join(['?' for _ in nights])
+            night_clause = f" AND date IN ({placeholders})"
+            night_args = list(nights)
+        else:
+            night_clause = ""
+            night_args = []
+
+        if phase == 4:
+            # Targets that have been plate-solved (wcs.success=1) are eligible
+            cursor.execute(f'''
+                UPDATE target
+                SET apphot      = 'platesolved',
+                    chart_id    = NULL,
+                    variable_auid = NULL,
+                    check_star_label = NULL
+                WHERE date IN (
+                    SELECT DISTINCT date FROM wcs WHERE success = 1{night_clause}
+                )
+                {"AND date IN (" + placeholders + ")" if nights else ""}
+            ''', night_args + night_args)  # night_args used twice: subquery + outer
+            affected = cursor.rowcount
+            label = "Phase 4 (VSX/VSP lookup)"
+            back_to = "'platesolved'"
+
+        elif phase == 5:
+            # Any target that has moved past 'ready' (photometry ran once)
+            states = ('processing', 'completed', 'validate', 'submitted', 'complete', 'report')
+            placeholders_states = ','.join(['?' for _ in states])
+            cursor.execute(f'''
+                UPDATE target
+                SET apphot = 'ready'
+                WHERE apphot IN ({placeholders_states}){night_clause}
+            ''', list(states) + night_args)
+            affected = cursor.rowcount
+            label = "Phase 5 (aperture photometry)"
+            back_to = "'ready'"
+
+        else:  # phase == 6
+            states = ('submitted', 'complete', 'report')
+            placeholders_states = ','.join(['?' for _ in states])
+            cursor.execute(f'''
+                UPDATE target
+                SET apphot = 'validate'
+                WHERE apphot IN ({placeholders_states}){night_clause}
+            ''', list(states) + night_args)
+            affected = cursor.rowcount
+            label = "Phase 6 (AAVSO report)"
+            back_to = "'validate'"
+
+        if not self.dry_run:
+            self.conn.commit()
+
+        night_desc = f" for nights: {', '.join(nights)}" if nights else " (all nights)"
+        prefix = "[DRY RUN] Would reset" if self.dry_run else "Reset"
+        print(f"  {prefix} {affected} target(s){night_desc} → ready to re-run {label}")
+        print(f"  apphot set back to {back_to}")
+        if self.dry_run:
+            print("  (no changes written — remove --dry-run to apply)")
+
     def close(self):
         """Close database connection."""
         if self.conn:
@@ -3504,8 +4226,16 @@ if __name__ == '__main__':
                         help='Skip phases 1-5, only generate AAVSO reports')
     parser.add_argument('--obscode', default='KSCA',
                         help='AAVSO observer code for reports (default: KSCA)')
-    parser.add_argument('--scan-only', action='store_true',
+    parser.add_argument('--mastercalproc', action='store_true',
                         help='Only scan directories and populate database (stop after phase 1 & 2)')
+    parser.add_argument('--ffwcsproc', action='store_true',
+                        help='Run phases 1, 2 & 3 (calibration + plate solving) then stop')
+    parser.add_argument('--wcs-quality', action='store_true',
+                        help='Print WCS data quality report (num_stars and faintest_mag consistency per target) then exit')
+    parser.add_argument('--reset-phase', type=int, choices=[4, 5, 6], metavar='{4,5,6}',
+                        help='Reset database state so the pipeline can be re-run from this phase '
+                             '(4=redo VSX/VSP lookup, 5=redo photometry, 6=redo AAVSO reports). '
+                             'Combine with --data-dir to limit to one night.')
     parser.add_argument('--max-workers', type=int, default=None,
                         help='Maximum number of parallel workers (default: CPU count)')
     parser.add_argument('--nights-limit', type=int, default=None,
@@ -3514,7 +4244,10 @@ if __name__ == '__main__':
                         help='Field of view height in arcminutes (image scale). Use this if ASTAP fails to solve due to changed image scale. Example: --fov-height 120')
     parser.add_argument('--fov-auto', action='store_true',
                         help='Use ASTAP auto-detection for field of view height (useful when image scale varies)')
-    
+    parser.add_argument('--cloud-sigma', type=float, default=3.0,
+                        help='Sigma threshold for cloud-frame rejection on tot_C_cnts (default: 3.0). '
+                             'Frames below (median - N*sigma) are removed from the photometry table.')
+
     args = parser.parse_args()
     
     pipeline = WombatPipeline(
@@ -3531,10 +4264,38 @@ if __name__ == '__main__':
     elif args.fov_auto:
         pipeline.fov_height = 'auto'
         print(f"Using ASTAP auto-detection for FOV height")
+    pipeline.cloud_sigma = args.cloud_sigma
+    if args.cloud_sigma != 3.0:
+        print(f"Cloud-frame rejection sigma: {args.cloud_sigma}")
     try:
-        pipeline.run(phase3_only=args.phase3_only, phase4_only=args.phase4_only, 
-                     phase5_only=args.phase5_only, phase6_only=args.phase6_only,
-                     obscode=args.obscode, scan_only=args.scan_only,
-                     nights_limit=args.nights_limit)
+        if args.reset_phase:
+            pipeline.setup_database()
+            from pathlib import Path as _Path
+            _data_dir = _Path(args.data_dir)
+            _has_cal = any(_data_dir.glob('Bias*')) or any(_data_dir.glob('Flat*')) \
+                       or any(_data_dir.glob('Light*')) or any(_data_dir.glob('LIGHT*'))
+            if _has_cal:
+                _nights = [_data_dir.name]
+            else:
+                _nights = [d.name for d in sorted(_data_dir.iterdir()) if d.is_dir()]
+            pipeline.reset_to_phase(args.reset_phase, nights=_nights)
+        elif args.wcs_quality:
+            pipeline.setup_database()
+            # Determine night scope from --data-dir the same way run() does
+            from pathlib import Path as _Path
+            _data_dir = _Path(args.data_dir)
+            _has_cal = any(_data_dir.glob('*/calibration')) or any(_data_dir.glob('*ias*')) \
+                       or any(_data_dir.glob('Bias*')) or any(_data_dir.glob('Flat*')) \
+                       or any(_data_dir.glob('Dark*')) or any(_data_dir.glob('Light*'))
+            if _has_cal:
+                _nights = [_data_dir.name]
+            else:
+                _nights = [d.name for d in sorted(_data_dir.iterdir()) if d.is_dir()]
+            pipeline.check_wcs_quality(nights=_nights)
+        else:
+            pipeline.run(phase3_only=args.phase3_only, phase4_only=args.phase4_only, 
+                         phase5_only=args.phase5_only, phase6_only=args.phase6_only,
+                         obscode=args.obscode, scan_only=args.mastercalproc, wcs_only=args.ffwcsproc,
+                         nights_limit=args.nights_limit)
     finally:
         pipeline.close()
